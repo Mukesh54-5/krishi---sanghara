@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KRISHI SANGRAH</title>
+    <script>
+      (function () {
+        try {
+          if (!window.opener) return;
+          var qs = new URLSearchParams(window.location.search || '');
+          var hs = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+          var code = qs.get('code');
+          var accessToken = hs.get('access_token');
+          var refreshToken = hs.get('refresh_token');
+          var err =
+            qs.get('error_description') ||
+            qs.get('error') ||
+            hs.get('error_description') ||
+            hs.get('error');
+          var isCallbackPath = window.location.pathname.indexOf('/auth/callback') === 0;
+          if ((isCallbackPath || code || accessToken || err) && (code || accessToken || err)) {
+            window.opener.postMessage(
+              {
+                type: 'SUPABASE_OAUTH_CALLBACK',
+                code: code,
+                accessToken: accessToken,
+                refreshToken: refreshToken,
+                error: err,
+              },
+              window.location.origin
+            );
+            window.close();
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <meta
+      name="description"
+      content="KRISHI SANGRAH — Centralized independent agricultural portal for government scheme discovery, eligibility checking, personalized recommendations, farming education, multilingual support, and AI farmer assistance."
+    />
+    <meta property="og:title" content="KRISHI SANGRAH" />
+    <meta
+      property="og:description"
+      content="KRISHI SANGRAH — Centralized independent agricultural portal for government scheme discovery, eligibility checking, personalized recommendations, farming education, multilingual support, and AI farmer assistance."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=Noto+Sans+Arabic:wght@400;600;700&family=Noto+Sans+Bengali:wght@400;600;700&family=Noto+Sans+Devanagari:wght@400;600;700&family=Noto+Sans+Gujarati:wght@400;600;700&family=Noto+Sans+Gurmukhi:wght@400;600;700&family=Noto+Sans+Kannada:wght@400;600;700&family=Noto+Sans+Malayalam:wght@400;600;700&family=Noto+Sans+Oriya:wght@400;600;700&family=Noto+Sans+Tamil:wght@400;600;700&family=Noto+Sans+Telugu:wght@400;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[#F5F8F5] text-[#303030] antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
