@@ -439,7 +439,7 @@ export async function searchNearbyAgriPlacesWithMeta(payload: {
     places: Array.isArray(data?.places) ? data.places : [],
     partialWarning: typeof data?.partialWarning === 'string' ? data.partialWarning : undefined,
   };
-  if (!out.partialWarning) {
+  if (!out.partialWarning && out.places.length > 0) {
     clientPlacesCache.set(cacheKey, {
       expiresAt: Date.now() + 5 * 60 * 1000,
       data: out,

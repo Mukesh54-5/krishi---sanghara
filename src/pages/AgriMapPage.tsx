@@ -173,16 +173,19 @@ export const AgriMapPage: React.FC = () => {
       if (seq !== searchSeqRef.current) return;
 
       const maxKm = radius / 1000;
-      const filteredSorted = results
-        .map((p) => {
-          const computedKm = haversineKm(coords.lat, coords.lng, p.latitude, p.longitude);
-          return {
+      const dedupedById = new Map<string, AgriPlaceItem & { _rawDistanceKm: number }>();
+      for (const p of results) {
+        const computedKm = haversineKm(coords.lat, coords.lng, p.latitude, p.longitude);
+        if (!Number.isFinite(computedKm) || computedKm > maxKm) continue;
+        if (!dedupedById.has(p.id)) {
+          dedupedById.set(p.id, {
             ...p,
             distanceKm: Number(computedKm.toFixed(1)),
             _rawDistanceKm: computedKm,
-          };
-        })
-        .filter((p) => Number.isFinite(p._rawDistanceKm) && p._rawDistanceKm <= maxKm)
+          });
+        }
+      }
+      const filteredSorted = Array.from(dedupedById.values())
         .sort((a, b) => a._rawDistanceKm - b._rawDistanceKm)
         .map(({ _rawDistanceKm: _, ...rest }) => rest);
       setPlaces(filteredSorted);
@@ -394,17 +397,35 @@ export const AgriMapPage: React.FC = () => {
 
   const handleCustomQuerySubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!customQuery.trim()) return;
+    const trimmedCustom = customQuery.trim();
+    const targetQuery = trimmedCustom ? trimmedCustom : selectedCategory.queries;
+    const targetCatId = trimmedCustom ? undefined : selectedCategory.id;
     if (needsLocationResolve()) {
       void resolveLocationAndSearch(
         { location: locationInput.trim() },
-        customQuery.trim(),
+        targetQuery,
+        radiusMeters,
+        currentLang,
+        targetCatId
+      );
+    } else {
+      void runSearchForCenter(center, targetQuery, radiusMeters, currentLang, targetCatId);
+    }
+  };
+
+  const handleSearchAllServices = () => {
+    const broadQuery = 'All Agricultural Services';
+    setCustomQuery(broadQuery);
+    if (needsLocationResolve()) {
+      void resolveLocationAndSearch(
+        { location: locationInput.trim() },
+        broadQuery,
         radiusMeters,
         currentLang,
         undefined
       );
     } else {
-      void runSearchForCenter(center, customQuery.trim(), radiusMeters, currentLang, undefined);
+      void runSearchForCenter(center, broadQuery, radiusMeters, currentLang, undefined);
     }
   };
 
@@ -904,32 +925,45 @@ export const AgriMapPage: React.FC = () => {
               <div className="p-6 text-center bg-[#F5F8F5] rounded-lg border border-[#E5E7EB] space-y-3">
                 <div>
                   <p className="text-sm font-semibold text-[#17613A]">
-                    {t('agriMap.noPlacesTitle')}
+                    <TranslatedText
+                      text={`Limited OpenStreetMap listings for this filter within ${Math.round(
+                        radiusMeters / 1000
+                      )} km`}
+                    />
                   </p>
                   <p className="mt-1 text-xs text-[#303030]/80">
                     {t('agriMap.noPlacesHint')}
                   </p>
                 </div>
-                {radiusMeters < 200000 && (
-                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                    {[50000, 100000, 200000]
-                      .filter((r) => r > radiusMeters)
-                      .map((nextR) => (
-                        <button
-                          key={nextR}
-                          type="button"
-                          onClick={() => handleRadiusChange(nextR)}
-                          className="px-3 py-1.5 text-xs font-semibold bg-white border border-[#17613A]/30 hover:bg-[#E6EFE9] text-[#17613A] rounded"
-                        >
-                          {nextR === 50000
-                            ? t('agriMap.within50Km')
-                            : nextR === 100000
-                            ? t('agriMap.within100Km')
-                            : t('agriMap.within200Km')}
-                        </button>
-                      ))}
-                  </div>
-                )}
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  {!customQuery.trim() && (
+                    <button
+                      type="button"
+                      onClick={handleSearchAllServices}
+                      className="px-3 py-1.5 text-xs font-semibold bg-[#17613A] hover:bg-[#207747] text-white rounded"
+                    >
+                      <TranslatedText text="Search All Agri Services" />
+                    </button>
+                  )}
+                  {[25000, 50000, 100000, 200000]
+                    .filter((r) => r > radiusMeters)
+                    .map((nextR) => (
+                      <button
+                        key={nextR}
+                        type="button"
+                        onClick={() => handleRadiusChange(nextR)}
+                        className="px-3 py-1.5 text-xs font-semibold bg-white border border-[#17613A]/30 hover:bg-[#E6EFE9] text-[#17613A] rounded"
+                      >
+                        {nextR === 25000
+                          ? t('agriMap.within25Km')
+                          : nextR === 50000
+                          ? t('agriMap.within50Km')
+                          : nextR === 100000
+                          ? t('agriMap.within100Km')
+                          : t('agriMap.within200Km')}
+                      </button>
+                    ))}
+                </div>
               </div>
             ) : (
               paginatedPlaces.map((place, index) => {

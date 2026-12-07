@@ -1860,7 +1860,16 @@ interface AgriPlaceOutput {
   directionsUri: string | null;
 }
 
-const overpassCache = new Map<string, CacheEntry<{ places: AgriPlaceOutput[]; partialWarning?: string }>>();
+interface OverpassCachedSearch {
+  places: AgriPlaceOutput[];
+  partialWarning?: string;
+  lat: number;
+  lng: number;
+  radiusMeters: number;
+  categoryKey: string;
+}
+
+const overpassCache = new Map<string, CacheEntry<OverpassCachedSearch>>();
 const overpassInFlight = new Map<string, Promise<unknown>>();
 
 const directionsCache = new Map<
@@ -1888,11 +1897,33 @@ function escapeOverpassRegex(input: string): string {
   return input.replace(/[.*+?^${}()|[\]\\"]/g, '\\$&').trim();
 }
 
+const BROAD_AGRI_SEARCH_RE =
+  /\b(all|all agricultural|all agri|agriculture|agricultural|farm service|farm services|agri service|agri services|nearby agri|other agri|general agriculture|kisan|krishi kendra)\b/i;
+
 function inferAgriCategory(categoryId: unknown, queryList: string[]): string | null {
   if (typeof categoryId === 'string' && categoryId.trim()) {
-    return categoryId.trim().toLowerCase();
+    const cleanId = categoryId.trim().toLowerCase();
+    if (cleanId === 'all' || cleanId === 'other' || cleanId === 'general') {
+      return null;
+    }
+    return cleanId;
   }
-  const joined = queryList.join(' ').toLowerCase();
+
+  const joined = queryList.join(' ').trim().toLowerCase();
+  if (!joined) return null;
+
+  // Treat broad catch-all custom searches or multi-category combinations as open multi-tag search
+  if (
+    /^(all|agriculture|agricultural|agri|farm|farmer|farmers|services|service|other|krishi|kisan|raitha)$/i.test(
+      joined
+    ) ||
+    /\b(all agri|all agricultural|all services|farm services|agri services|agricultural services|other agricultural|nearby agriculture|dairy|veterinary|vet|cold storage|warehouse|godown|irrigation|drip|nursery|cooperative|pacs)\b/i.test(
+      joined
+    )
+  ) {
+    return null;
+  }
+
   if (
     /\b(apmc|mandi|mandis|agricultural produce market|krishi upaj|krishi utpanna|market yard|bazaar samiti|bazar samiti)\b/i.test(
       joined
@@ -1933,111 +1964,215 @@ function buildOverpassQuery(opts: {
   radiusMeters: number;
   category: string | null;
   queryList: string[];
+  lean?: boolean;
 }): string {
-  const { lat, lng, radiusMeters, category, queryList } = opts;
+  const { lat, lng, radiusMeters, category, queryList, lean = false } = opts;
   const rMeters = Math.min(Math.max(radiusMeters, 1000), 200000);
   const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
   const dLat = rMeters / 111320;
   const dLng = rMeters / (111320 * cosLat);
   const fullBox = `${(lat - dLat).toFixed(4)},${(lng - dLng).toFixed(4)},${(lat + dLat).toFixed(4)},${(lng + dLng).toFixed(4)}`;
 
-  const inner25Meters = Math.min(rMeters, 25000);
-  const i25Lat = inner25Meters / 111320;
-  const i25Lng = inner25Meters / (111320 * cosLat);
-  const nameBox25 =
+  // Keep untagged bare-name scans on nodes up to 25 km and regex/building clauses within 60 km so 50-200 km queries finish in 2-7s without Overpass timeouts
+  const nameCapMeters = Math.min(rMeters, 25000);
+  const nLat = nameCapMeters / 111320;
+  const nLng = nameCapMeters / (111320 * cosLat);
+  const nameBox =
     rMeters > 25000
-      ? `${(lat - i25Lat).toFixed(4)},${(lng - i25Lng).toFixed(4)},${(lat + i25Lat).toFixed(4)},${(lng + i25Lng).toFixed(4)}`
+      ? `${(lat - nLat).toFixed(4)},${(lng - nLng).toFixed(4)},${(lat + nLat).toFixed(4)},${(lng + nLng).toFixed(4)}`
       : fullBox;
 
-  const local35Meters = Math.min(rMeters, 35000);
-  const l35Lat = local35Meters / 111320;
-  const l35Lng = local35Meters / (111320 * cosLat);
+  const medMeters = Math.min(rMeters, 120000);
+  const mLat = medMeters / 111320;
+  const mLng = medMeters / (111320 * cosLat);
+  const medBox =
+    rMeters > 120000
+      ? `${(lat - mLat).toFixed(4)},${(lng - mLng).toFixed(4)},${(lat + mLat).toFixed(4)},${(lng + mLng).toFixed(4)}`
+      : fullBox;
+
+  const sub50Meters = Math.min(rMeters, 60000);
+  const sLat = sub50Meters / 111320;
+  const sLng = sub50Meters / (111320 * cosLat);
+  const sub50Box =
+    rMeters > 60000
+      ? `${(lat - sLat).toFixed(4)},${(lng - sLng).toFixed(4)},${(lat + sLat).toFixed(4)},${(lng + sLng).toFixed(4)}`
+      : fullBox;
+
+  const localMeters = Math.min(rMeters, 20000);
+  const lLat = localMeters / 111320;
+  const lLng = localMeters / (111320 * cosLat);
   const localBox =
-    rMeters > 35000
-      ? `${(lat - l35Lat).toFixed(4)},${(lng - l35Lng).toFixed(4)},${(lat + l35Lat).toFixed(4)},${(lng + l35Lng).toFixed(4)}`
+    rMeters > 20000
+      ? `${(lat - lLat).toFixed(4)},${(lng - lLng).toFixed(4)},${(lat + lLat).toFixed(4)},${(lng + lLng).toFixed(4)}`
       : fullBox;
 
   const clauses: string[] = [];
 
-  // Use tag-indexed Overpass selectors for wide boxes and POSIX ERE word-bounded fallback for untagged rural POIs.
+  if (lean) {
+    // Tier-2 Lean Exact-Tag Overpass Query: pure B-tree exact = lookups for high reliability up to 200 km
+    switch (category) {
+      case 'mandi':
+        clauses.push(
+          `nw["amenity"="marketplace"](${fullBox});`,
+          `nw["shop"="wholesale"](${medBox});`
+        );
+        break;
+      case 'rsk':
+        clauses.push(
+          `nwr["office"="agriculture"](${fullBox});`,
+          `nw["landuse"="greenhouse_horticulture"](${fullBox});`,
+          `nw["office"="cooperative"](${medBox});`,
+          `node["office"="government"](${sub50Box});`
+        );
+        break;
+      case 'kvk':
+        clauses.push(
+          `nwr["office"="research"](${fullBox});`,
+          `nwr["amenity"="research_institute"](${fullBox});`,
+          `nwr["amenity"="laboratory"](${fullBox});`,
+          `nw["amenity"="university"](${fullBox});`,
+          `nw["amenity"="college"](${medBox});`
+        );
+        break;
+      case 'seeds':
+        clauses.push(
+          `nwr["shop"="agrarian"](${fullBox});`,
+          `nw["shop"="farm"](${medBox});`,
+          `nw["shop"="garden_centre"](${medBox});`,
+          `nw["office"="cooperative"](${medBox});`
+        );
+        break;
+      case 'machinery':
+        clauses.push(
+          `nwr["shop"="tractor"](${fullBox});`,
+          `nwr["shop"="agricultural_machinery"](${fullBox});`,
+          `nwr["craft"="agricultural_engines"](${fullBox});`,
+          `nwr["shop"="machinery"](${fullBox});`
+        );
+        break;
+      default:
+        clauses.push(
+          `nw["amenity"="marketplace"](${fullBox});`,
+          `nwr["amenity"="veterinary"](${fullBox});`,
+          `nwr["amenity"="cold_storage"](${fullBox});`,
+          `nwr["amenity"="research_institute"](${fullBox});`,
+          `nwr["shop"="agrarian"](${fullBox});`,
+          `nw["shop"="garden_centre"](${medBox});`,
+          `nw["shop"="farm"](${medBox});`,
+          `nw["shop"="spices"](${medBox});`,
+          `nw["shop"="country_store"](${medBox});`,
+          `nwr["shop"="agricultural_machinery"](${fullBox});`,
+          `nwr["shop"="machinery"](${fullBox});`,
+          `nwr["shop"="tractor"](${fullBox});`,
+          `nw["shop"="dairy"](${medBox});`,
+          `nw["shop"="organic"](${medBox});`,
+          `nwr["office"="agriculture"](${fullBox});`,
+          `nw["office"="forestry"](${medBox});`,
+          `nw["office"="cooperative"](${medBox});`,
+          `nwr["office"="research"](${fullBox});`,
+          `nwr["craft"="agricultural_engines"](${fullBox});`,
+          `nw["craft"="gristmill"](${medBox});`,
+          `nwr["industrial"="cold_storage"](${fullBox});`,
+          `nw["industrial"="mill"](${medBox});`,
+          `nwr["industrial"="agro"](${fullBox});`,
+          `nw["landuse"="plant_nursery"](${medBox});`
+        );
+        break;
+    }
+    const dedupedLean = Array.from(new Set(clauses));
+    return `[out:json][timeout:9];\n(\n  ${dedupedLean.join('\n  ')}\n);\nout center tags;`;
+  }
+
+  // Tier-1 Comprehensive Query with zero relation/building=yes bloat at 50-200 km & strict per-category isolation
   switch (category) {
     case 'mandi':
       clauses.push(
-        `nw["amenity"="marketplace"](${fullBox});`,
-        `nw["shop"~"^(farm|greengrocer|supermarket|wholesale)$"]["name"~"APMC|Mandi|Mandis|Anaj|Sabzi|Grain Market|Vegetable Market|Fruit Market|Krishi Upaj|Krishi Utpanna|Bazar Samiti|Bazaar Samiti|Market Yard|Regulated Market|Rythu|Uzhavar|Santhe|TAPMCS|TAPCMS",i](${rMeters > 60000 ? localBox : fullBox});`,
-        `nw["name"~"(^|[^A-Za-z0-9])(APMC|Mandi|Mandis|Anaj Mandi|Sabzi Mandi|Grain Market|Vegetable Market|Fruit Market|Krishi Upaj|Krishi Utpanna|Bazar Samiti|Bazaar Samiti|Market Yard|Regulated Market|Rythu|Uzhavar|Santhe|TAPMCS|TAPCMS)($|[^A-Za-z0-9])",i](${nameBox25});`
+        `${rMeters <= 80000 ? 'nwr' : 'nw'}["amenity"="marketplace"](${fullBox});`,
+        `nw["shop"="wholesale"](${medBox});`,
+        `nw["landuse"~"^(commercial|retail|industrial)$"]["name"~"APMC|Mandi|Market Yard|Agricultural Produce|Regulated Market|Santhe|Sandhai|Rythu|Uzhavar",i](${sub50Box});`,
+        `nw["office"~"^(cooperative|government)$"]["name"~"APMC|Mandi|TAPMCS|TAPCMS|Bagayatdar|Market Committee|Agricultural Produce",i](${sub50Box});`,
+        `node["name"~"(^|[^A-Za-z0-9])(APMC|A\\\\.?P\\\\.?M\\\\.?C|Mandi|Mandis|Anaj Mandi|Sabzi Mandi|Grain Market|Vegetable Market|Fruit Market|Flower Market|Spice Market|Produce Market|Krishi Upaj|Krishi Utpanna|Market Yard|Regulated Market|Wholesale Market|Rythu Bazaar|Uzhavar Sandhai|Santhe|Sandhai|TAPMCS|TAPCMS|Bagayatdar)($|[^A-Za-z0-9])",i](${nameBox});`
       );
       break;
+
     case 'rsk':
       clauses.push(
-        `nw["office"="agriculture"](${fullBox});`,
-        rMeters <= 50000
-          ? `nw["office"="government"](${fullBox});`
-          : `nw["office"="government"]["name"~"Raitha|Raita|Rytha|Samparka|Rythu|Krishi|Agri|Agriculture|Horticulture|Sericulture|Farmers Service|Watershed|TAPCMS",i](${fullBox});`,
-        `nw["amenity"~"^(public_building|townhall|community_centre)$"]["name"~"Raitha|Raita|Rytha|Samparka|Rythu Bharosa|Krishi Bhavan|Krishi Bhawan|Agriculture Office|Horticulture|Sericulture|Krishi Seva|Farmers Service",i](${fullBox});`,
-        `nw["name"~"(^|[^A-Za-z0-9])(Raitha Samparka|Raita Samparka|Rytha Samparka|Rythu Bharosa|Krishi Bhavan|Krishi Bhawan|Agriculture Office|Agricultural Office|Department of Agriculture|Sericulture Department|Horticulture Office|Krishi Seva|Kisan Seva)($|[^A-Za-z0-9])",i](${nameBox25});`
+        `nwr["office"="agriculture"](${fullBox});`,
+        `nw["landuse"="greenhouse_horticulture"](${fullBox});`,
+        `nw["office"="cooperative"](${medBox});`,
+        `node["office"="government"](${sub50Box});`,
+        `nw["building"~"^(public|government|civic)$"]["name"~"Raitha|Raita|Rytha|Samparka|Rythu Bharosa|Krishi Bhavan|Krishi Bhawan|Agriculture Office|Department of Agriculture|Horticulture Department|Department of Horticulture|Sericulture|Agro Clinic",i](${sub50Box});`,
+        `nw["amenity"~"^(public_building|townhall|community_centre)$"]["name"~"Raitha|Raita|Rytha|Samparka|Rythu Bharosa|Krishi Bhavan|Agriculture Office|Horticulture|Sericulture|Krishi Seva|Farmers Service|PACS|TAPCMS",i](${medBox});`,
+        `node["name"~"(^|[^A-Za-z0-9])(Raitha|Raita|Rytha|Samparka|Rythu Bharosa|Krishi Bhavan|Krishi Bhawan|Agriculture Office|Agricultural Office|Department of Agriculture|Agriculture Department|Horticulture Department|Department of Horticulture|Sericulture Department|Krishi Seva|Kisan Seva|Farmers Service|Farmer Service|Agro Clinic|PACS|TAPCMS|TAPMCS|Watershed)($|[^A-Za-z0-9])",i](${nameBox});`
       );
       break;
+
     case 'kvk':
+      // Exact B-tree tag lookups run <6s even at 200 km; Node.js strictly filters KVK / Vignana / Soil Lab / Agri Research / Agri Colleges
       clauses.push(
-        `nw["office"="research"](${fullBox});`,
-        `nw["office"="agriculture"](${fullBox});`,
-        `nw["amenity"="research_institute"](${fullBox});`,
-        `nw["amenity"="laboratory"](${fullBox});`,
-        `nw["amenity"~"^(college|university)$"]["name"~"Agri|Agricultural|Krishi|K\\\\.?V\\\\.?K|Soil|Horticult|Forestry|Veterinary|Fisheries|Sericulture|ZARS|ICAR|VC Farm|V\\\\.C\\\\. Farm",i](${fullBox});`,
-        `nw["office"="government"]["name"~"Krishi Vigyan|Krishi Vignana|KVK|Soil|Agricultural Research|ZARS|Seed Testing",i](${fullBox});`,
-        `nw["name"~"(^|[^A-Za-z0-9])(Krishi Vigyan|Krishi Vignana|K\\\\.?V\\\\.?K|Soil Testing|Soil Lab|Soil Health|ZARS|Agricultural Research|College of Agriculture|University of Agricultural)($|[^A-Za-z0-9])",i](${nameBox25});`
+        `nwr["office"="research"](${fullBox});`,
+        `nwr["amenity"="research_institute"](${fullBox});`,
+        `nwr["amenity"="laboratory"](${fullBox});`,
+        `nw["amenity"="university"](${fullBox});`,
+        `nw["amenity"="college"](${medBox});`,
+        `node["office"="government"](${sub50Box});`,
+        `node["name"~"(^|[^A-Za-z0-9])(Krishi Vigyan|Krishi Vignana|K\\\\.?V\\\\.?K|Soil Testing|Soil Lab|Soil Health|Soil Survey|Landuse Planning|ZARS|Agricultural Research|Horticultural Research|College of Agriculture|University of Agricultural|ICAR|IIHR|NBSS|Farm Science Centre|Silkworm Seed)($|[^A-Za-z0-9])",i](${nameBox});`
       );
       break;
+
     case 'seeds':
       clauses.push(
-        `nw["shop"="agrarian"](${fullBox});`,
-        `nw["shop"="garden_centre"](${fullBox});`,
-        `nw["shop"="farm"](${fullBox});`,
-        `nw["landuse"="plant_nursery"](${fullBox});`
-      );
-      if (rMeters <= 50000) {
-        clauses.push(
-          `nw["shop"~"^(general|hardware|supermarket|department_store|chemist|trade|wholesale)$"]["name"~"Agro|Seed|Seeds|Fertil|Pesticide|Beej|Khad|Krishi Kendra|Agri Center|Agri Centre|Kisan|Kissan|Nursery",i](${fullBox});`
-        );
-      }
-      clauses.push(
-        `nw["name"~"(^|[^A-Za-z0-9])(Agro|Seed|Seeds|Fertilizer|Fertilizers|Fertiliser|Fertilisers|Pesticide|Pesticides|Beej|Khad|Krishi Kendra|Agri Center|Agri Centre|Kisan Kendra|Plant Nursery)($|[^A-Za-z0-9])",i](${nameBox25});`
+        `nwr["shop"="agrarian"](${fullBox});`,
+        `nwr["shop"="farm"](${medBox});`,
+        `nwr["shop"="garden_centre"](${medBox});`,
+        `nw["office"="cooperative"](${medBox});`,
+        `node["shop"]["name"~"Agro|Agri|Krishi|Seed|Seeds|Fertil|Pesticide|Beej|Khad|Crop|Plant Protection|Bio|Input|TAPCMS|PACS|Bagayatdar",i](${sub50Box});`,
+        `nw["landuse"~"^(industrial|commercial)$"]["name"~"Seeds|Seed|Fertilizer|Fertilizers|Fertiliser|Fertilisers|Agro|Pesticide",i](${sub50Box});`,
+        `node["name"~"(^|[^A-Za-z0-9])(Agro|Agri Input|Agri Clinic|Seed|Seeds|Fertilizer|Fertilizers|Fertiliser|Fertilisers|Pesticide|Pesticides|Beej|Khad|Krishi Kendra|Agri Center|Agri Centre|Kisan Kendra|Crop Care|Biofertilizer)($|[^A-Za-z0-9])",i](${nameBox});`
       );
       break;
+
     case 'machinery':
       clauses.push(
-        `nw["craft"="agricultural_engines"](${fullBox});`,
-        `nw["shop"="agricultural_machinery"](${fullBox});`,
-        `nw["shop"="machinery"](${fullBox});`,
-        `nw["shop"="tractor"](${fullBox});`
-      );
-      if (rMeters <= 50000) {
-        clauses.push(
-          `nw["shop"~"^(hardware|car_repair|trade|doityourself)$"]["name"~"Tractor|Agri|Agro|Implement|Yantra|Rotavator|Harvester|Thresher|Power Tiller|Sprayer|Drip|Sprinkler|Irrigation|Pump|John Deere|Swaraj|Sonalika|Kubota|Eicher|Tafe|Farmtrac|Mahindra|Massey|New Holland|Escorts|Powertrac|VST|Kirloskar|Jain Irrigation|Netafim",i](${fullBox});`
-        );
-      }
-      clauses.push(
-        `nw["name"~"(^|[^A-Za-z0-9])(Tractor|Tractors|Agri Equipment|Agro Machinery|Agricultural Machinery|Krishi Yantra|Rotavator|Harvester|Drip Irrigation|John Deere|Swaraj|Sonalika|Kubota|Mahindra Tractor|Massey Ferguson|New Holland|Farmtrac)($|[^A-Za-z0-9])",i](${nameBox25});`
+        `nwr["shop"="tractor"](${fullBox});`,
+        `nwr["shop"="agricultural_machinery"](${fullBox});`,
+        `nwr["craft"="agricultural_engines"](${fullBox});`,
+        `nwr["shop"="machinery"](${fullBox});`,
+        `node["shop"]["name"~"Tractor|Tractors|Agri Machinery|Agro Machinery|Agricultural Machinery|Farm Machinery|Farm Equipment|Agri Equipment|Agricultural Implements|Farm Implements|Krishi Yantra|Kisan Yantra|Rotavator|Harvester|Thresher|Power Tiller|Chaff Cutter|Sprayer|Drip Irrigation|Sprinkler|Irrigation|Pump|John Deere|Johm Deere|Massey Ferguson|New Holland|Farmtrac|Powertrac|Swaraj Tractor|Sonalika|Kubota Tractor|Tafe Tractor|Mahindra Tractor|Eicher Tractor|VST",i](${sub50Box});`,
+        `nw["landuse"~"^(industrial|commercial|retail)$"]["name"~"Tractor|Tractors|Agri Machinery|Farm Machinery|Agricultural Machinery|John Deere|Massey Ferguson|New Holland|Farmtrac|Powertrac|Swaraj|Sonalika|Kubota|VST Tillers",i](${sub50Box});`,
+        `node["name"~"(^|[^A-Za-z0-9])(Tractor|Tractors|Tractor Showroom|Tractor Dealer|Tractor Agency|Agri Machinery|Agro Machinery|Agricultural Machinery|Farm Machinery|Farm Equipment|Agri Equipment|Agricultural Implements|Farm Implements|Krishi Yantra|Kisan Yantra|Rotavator|Combine Harvester|Harvester|Thresher|Power Tiller|Chaff Cutter|Drip Irrigation|Sprinkler System|Equipment Rental|Machinery Rental|Tractor Rental|John Deere|Massey Ferguson|New Holland|Farmtrac|Powertrac)($|[^A-Za-z0-9])",i](${nameBox});`
       );
       break;
+
     default: {
       const lowerJoined = queryList.join(' ').toLowerCase();
+      const isBroadAll =
+        !lowerJoined ||
+        /^(all|agriculture|agricultural|agri|farm|farmer|farmers|services|service|other|krishi|kisan|raitha)$/i.test(
+          lowerJoined
+        ) ||
+        BROAD_AGRI_SEARCH_RE.test(lowerJoined);
+
       if (
+        isBroadAll ||
         lowerJoined.includes('cold') ||
         lowerJoined.includes('storage') ||
         lowerJoined.includes('warehouse') ||
-        lowerJoined.includes('godown')
+        lowerJoined.includes('godown') ||
+        lowerJoined.includes('mill') ||
+        lowerJoined.includes('sugar')
       ) {
         clauses.push(
-          `nw["amenity"="cold_storage"](${fullBox});`,
-          `nw["industrial"="cold_storage"](${fullBox});`,
-          `nw["shop"~"^(storage|wholesale|farm)$"](${fullBox});`,
-          `nw["building"~"^(warehouse|industrial)$"]["name"~"Cold|Storage|Godown|Warehous|Agri|FCI|Sheet",i](${localBox});`,
-          `nw["name"~"Cold Storage|Sheetagruh|Sheetgruh|Godown|FCI Warehouse|Agri Warehouse",i](${nameBox25});`
+          `nwr["amenity"="cold_storage"](${fullBox});`,
+          `nwr["industrial"~"^(cold_storage|mill|grain|agro)$"](${medBox});`,
+          `nw["craft"="gristmill"](${medBox});`,
+          `nw["shop"~"^(storage|wholesale|farm)$"](${localBox});`,
+          `nw["building"~"^(warehouse|industrial)$"]["name"~"Cold|Storage|Godown|Warehous|FCI|Rice Mill|Flour Mill|Dal Mill|Oil Mill|Sugar|Jaggery|Saw Mill|Coffee|Areca|Cashew|Agro|Agri",i](${nameBox});`,
+          `node["name"~"Cold Storage|Sheetagruh|Sheetgruh|Godown|FCI Warehouse|Agri Warehouse|Rice Mill|Flour Mill|Dal Mill|Oil Mill|Sugar Mill|Sugars",i](${nameBox});`
         );
       }
       if (
+        isBroadAll ||
         lowerJoined.includes('vet') ||
         lowerJoined.includes('animal') ||
         lowerJoined.includes('livestock') ||
@@ -2046,85 +2181,117 @@ function buildOverpassQuery(opts: {
         lowerJoined.includes('milk')
       ) {
         clauses.push(
-          `nw["amenity"="veterinary"](${fullBox});`,
-          `nw["shop"="dairy"](${fullBox});`,
-          `nw["name"~"Veterinary|Pashu|Vet Medical|Vet Clinic|Milk Union|Dairy",i](${nameBox25});`
+          `nwr["amenity"="veterinary"](${fullBox});`,
+          `nw["amenity"~"^(hospital|clinic)$"]["name"~"Vet|Veterinary|Pashu|Animal|Livestock|Cattle",i](${medBox});`,
+          `nw["shop"="dairy"](${medBox});`,
+          `node["name"~"Veterinary|Pashu|Vet Medical|Vet Clinic|Milk Union|Dairy|KMF|Nandini",i](${nameBox});`
         );
       }
       if (
+        isBroadAll ||
         lowerJoined.includes('drip') ||
         lowerJoined.includes('irrigation') ||
         lowerJoined.includes('pump') ||
-        lowerJoined.includes('solar')
+        lowerJoined.includes('pipe') ||
+        lowerJoined.includes('solar') ||
+        lowerJoined.includes('tractor') ||
+        lowerJoined.includes('machinery') ||
+        lowerJoined.includes('equipment')
       ) {
         clauses.push(
-          `nw["craft"="agricultural_engines"](${fullBox});`,
-          `nw["shop"~"^(agrarian|agricultural_machinery|machinery|tractor|hardware|trade)$"](${localBox});`,
-          `nw["name"~"Drip|Irrigation|Sprinkler|Solar Pump|Agri Pump",i](${nameBox25});`
+          `nwr["craft"~"^(agricultural_engines|blacksmith|welder)$"](${medBox});`,
+          `nwr["shop"~"^(agricultural_machinery|machinery|tractor)$"](${fullBox});`,
+          `nw["shop"~"^(hardware|trade|doityourself|rural)$"]["name"~"Tractor|Agri|Agro|Drip|Irrigation|Pump|Pipe|Sprinkler|Solar|Implement|Kirloskar|Mahindra|John Deere",i](${nameBox});`,
+          `node["name"~"Tractor|Drip|Irrigation|Sprinkler|Solar Pump|Agri Pump|Submersible|Machinery",i](${nameBox});`
         );
       }
       if (
+        isBroadAll ||
         lowerJoined.includes('soil') ||
         lowerJoined.includes('lab') ||
         lowerJoined.includes('kvk') ||
         lowerJoined.includes('research')
       ) {
         clauses.push(
-          `nw["office"~"^(research|agriculture)$"](${fullBox});`,
-          `nw["amenity"~"^(laboratory|research_institute|college|university)$"](${fullBox});`
+          `nwr["office"~"^(research|agriculture|educational_institution)$"](${medBox});`,
+          `nwr["amenity"~"^(laboratory|research_institute)$"](${fullBox});`,
+          `nw["amenity"~"^(college|university|school)$"]["name"~"Agri|Agricultural|Krishi|KVK|Soil|Horticult|Forestry|Veterinary",i](${fullBox});`
         );
       }
       if (
+        isBroadAll ||
         lowerJoined.includes('seed') ||
         lowerJoined.includes('fertil') ||
         lowerJoined.includes('agro') ||
-        lowerJoined.includes('nursery')
+        lowerJoined.includes('nursery') ||
+        lowerJoined.includes('spice') ||
+        lowerJoined.includes('organic') ||
+        lowerJoined.includes('crop') ||
+        lowerJoined.includes('rice')
       ) {
         clauses.push(
-          `nw["shop"~"^(agrarian|garden_centre|farm)$"](${fullBox});`,
-          `nw["landuse"="plant_nursery"](${fullBox});`
+          `nw["shop"~"^(agrarian|garden_centre|farm|spices|country_store|tea|coffee|organic)$"](${medBox});`,
+          `nw["landuse"="plant_nursery"](${medBox});`,
+          `nw["landuse"~"^(farmland|orchard)$"]["crop"]["name"](${localBox});`,
+          `nw["landuse"~"^(farmland|orchard)$"]["produce"]["name"](${localBox});`
         );
       }
       if (
+        isBroadAll ||
         lowerJoined.includes('mandi') ||
         lowerJoined.includes('market') ||
-        lowerJoined.includes('apmc')
+        lowerJoined.includes('apmc') ||
+        lowerJoined.includes('santhe')
       ) {
-        clauses.push(`nw["amenity"="marketplace"](${fullBox});`);
+        clauses.push(
+          `nw["amenity"="marketplace"](${fullBox});`,
+          `nw["shop"~"^(fruits|vegetables|greengrocer|wholesale)$"](${localBox});`,
+          `nw["landuse"~"^(commercial|retail|industrial)$"]["name"~"APMC|Mandi|Market Yard|Santhe|Bagayatdar|TAPCMS",i](${fullBox});`
+        );
       }
       if (
+        isBroadAll ||
         lowerJoined.includes('rsk') ||
         lowerJoined.includes('raitha') ||
         lowerJoined.includes('samparka') ||
         lowerJoined.includes('krishi') ||
-        lowerJoined.includes('office')
-      ) {
-        clauses.push(`nw["office"~"^(agriculture|government)$"](${fullBox});`);
-      }
-      if (
-        lowerJoined.includes('tractor') ||
-        lowerJoined.includes('machinery') ||
-        lowerJoined.includes('equipment')
+        lowerJoined.includes('office') ||
+        lowerJoined.includes('forest') ||
+        lowerJoined.includes('coop') ||
+        lowerJoined.includes('society') ||
+        lowerJoined.includes('pacs')
       ) {
         clauses.push(
-          `nw["craft"="agricultural_engines"](${fullBox});`,
-          `nw["shop"~"^(agricultural_machinery|tractor|machinery)$"](${fullBox});`
+          `nwr["office"~"^(agriculture|cooperative|forestry)$"](${medBox});`,
+          `nw["office"="government"]["name"~"Raitha|Raita|Rytha|Samparka|Krishi|Agri|Agriculture|Horticult|Sericult|Forest|Watershed|TAPCMS|PACS|Sahakar",i](${sub50Box});`,
+          `nw["building"~"^(public|government|office|civic)$"]["name"~"Raitha|Raita|Samparka|Krishi|Agriculture Office|Forest Office|Range Forest|Horticulture|Sericulture|Watershed|Sahakar|TAPCMS|PACS",i](${nameBox});`
         );
       }
 
       const safeTerms = queryList
         .flatMap((q) => q.split(/[,/]+/))
         .map((s) => escapeOverpassRegex(s))
-        .filter((s) => s.length >= 3)
-        .slice(0, 4);
-      const reStr = safeTerms.length > 0 ? safeTerms.join('|') : 'APMC|Mandi|Krishi|Agro|Tractor|Soil';
-      clauses.push(`nw["name"~"${reStr}",i](${nameBox25});`);
+        .filter((s) => s.length >= 3 && !/^(all|other|services|service|nearby|agri)$/i.test(s))
+        .slice(0, 6);
+      const reStr = isBroadAll
+        ? 'APMC|Mandi|Santhe|Raitha|Krishi|Agro|Seed|Fertil|Pesticide|Tractor|Machinery|Irrigation|Pump|Soil|KVK|Veterinary|Pashu|Nursery|Dairy|Cooperative|PACS|TAPCMS|Sahakar|Bagayatdar|Cold Storage|Godown|Rice Mill|Flour Mill|Sugar|Forest Office|Range Forest'
+        : safeTerms.length > 0
+        ? safeTerms.join('|')
+        : 'APMC|Mandi|Krishi|Agro|Tractor|Soil|Cooperative|Rice Mill';
+      clauses.push(`node["name"~"${reStr}",i](${nameBox});`);
+      if (!isBroadAll && safeTerms.length > 0) {
+        clauses.push(
+          `nw["shop"]["name"~"${reStr}",i](${medBox});`,
+          `nw["office"]["name"~"${reStr}",i](${sub50Box});`
+        );
+      }
       break;
     }
   }
 
-  const timeoutSec = rMeters >= 100000 ? 18 : rMeters > 50000 ? 15 : 11;
-  return `[out:json][timeout:${timeoutSec}];\n(\n  ${clauses.join('\n  ')}\n);\nout center tags;`;
+  const dedupedClauses = Array.from(new Set(clauses));
+  const timeoutSec = rMeters >= 100000 ? 12 : rMeters > 50000 ? 10 : 9;
+  return `[out:json][timeout:${timeoutSec}];\n(\n  ${dedupedClauses.join('\n  ')}\n);\nout center tags;`;
 }
 
 function cleanOsmLocTag(val?: string | null): string | null {
@@ -2142,11 +2309,15 @@ function extractOsmMeta(tags: Record<string, string>) {
       tags['addr:hamlet'] ||
       tags['addr:suburb'] ||
       tags['addr:locality'] ||
+      tags['addr:place'] ||
       tags['addr:town'] ||
       tags['addr:city']
   );
   const district = cleanOsmLocTag(
-    tags['addr:district'] || tags['addr:state_district'] || tags['addr:county']
+    tags['addr:district'] ||
+      tags['addr:state_district'] ||
+      tags['addr:county'] ||
+      tags['addr:subdistrict']
   );
   const state = cleanOsmLocTag(tags['addr:state']);
   return { phone, village, district, state };
@@ -2160,9 +2331,9 @@ function formatOsmAddress(tags: Record<string, string>, fallbackLat: number, fal
     tags['addr:housename'],
     tags['addr:housenumber'],
     tags['addr:street'],
-    tags['addr:suburb'] || tags['addr:locality'] || tags['addr:neighbourhood'],
+    tags['addr:place'] || tags['addr:suburb'] || tags['addr:locality'] || tags['addr:neighbourhood'],
     tags['addr:village'] || tags['addr:town'] || tags['addr:city'],
-    tags['addr:district'] || tags['addr:state_district'],
+    tags['addr:block'] || tags['addr:subdistrict'] || tags['addr:district'] || tags['addr:state_district'],
     tags['addr:state'],
     tags['addr:postcode'],
   ]
@@ -2179,26 +2350,70 @@ function formatOsmAddress(tags: Record<string, string>, fallbackLat: number, fal
 }
 
 function formatOsmPrimaryType(tags: Record<string, string>, category: string | null): string {
-  const nameLower = (tags.name || '').toLowerCase();
-  if (nameLower.includes('apmc') || nameLower.includes('mandi')) return 'APMC Wholesale Market';
-  if (nameLower.includes('raitha samparka')) return 'Raitha Samparka Kendra';
-  if (nameLower.includes('krishi vigyan') || nameLower.includes('kvk')) return 'Krishi Vigyan Kendra';
+  const nameLower = `${tags['name:en'] || ''} ${tags.name || ''}`.toLowerCase();
+  if (nameLower.includes('apmc') || nameLower.includes('mandi') || nameLower.includes('market yard')) {
+    return 'APMC Wholesale Market';
+  }
+  if (nameLower.includes('raitha samparka') || nameLower.includes('raita samparka')) {
+    return 'Raitha Samparka Kendra';
+  }
+  if (nameLower.includes('krishi vigyan') || /\bk\.?v\.?k\b/i.test(nameLower)) {
+    return 'Krishi Vigyan Kendra';
+  }
   if (nameLower.includes('soil')) return 'Soil Testing Lab';
-  if (tags.amenity === 'cold_storage' || tags.industrial === 'cold_storage' || nameLower.includes('cold storage')) {
+  if (
+    tags.amenity === 'cold_storage' ||
+    tags.industrial === 'cold_storage' ||
+    nameLower.includes('cold storage') ||
+    nameLower.includes('godown') ||
+    nameLower.includes('fci warehouse')
+  ) {
     return 'Cold Storage & Warehouse';
   }
-  if (tags.shop === 'agrarian' || nameLower.includes('seed') || nameLower.includes('fertilizer')) {
+  if (
+    tags.craft === 'gristmill' ||
+    tags.industrial === 'mill' ||
+    /\b(rice mill|flour mill|dal mill|oil mill|sugar mill|sugars|jaggery|saw mill)\b/i.test(nameLower)
+  ) {
+    return 'Agro Processing & Mill';
+  }
+  if (tags.shop === 'agrarian' || nameLower.includes('seed') || nameLower.includes('fertilizer') || nameLower.includes('fertiliser')) {
     return 'Seeds & Fertilizers';
   }
-  if (tags.craft === 'agricultural_engines' || nameLower.includes('tractor') || nameLower.includes('machinery')) {
+  if (tags.landuse === 'plant_nursery' || tags.shop === 'garden_centre' || nameLower.includes('nursery')) {
+    return 'Plant Nursery & Saplings';
+  }
+  if (tags.craft === 'agricultural_engines' || tags.shop === 'agricultural_machinery' || tags.shop === 'tractor' || nameLower.includes('tractor') || nameLower.includes('machinery')) {
     return 'Tractors & Equipment';
   }
-  if (nameLower.includes('irrigation') || nameLower.includes('drip')) return 'Irrigation & Equipment';
-  if (tags.amenity === 'marketplace') return 'Agricultural Market';
+  if (nameLower.includes('irrigation') || nameLower.includes('drip') || nameLower.includes('pump')) {
+    return 'Irrigation & Equipment';
+  }
+  if (tags.amenity === 'marketplace' || ['fruits', 'vegetables', 'greengrocer'].includes(tags.shop || '')) {
+    return 'Agricultural Market';
+  }
+  if (tags.office === 'forestry' || /\b(forest office|range forest)\b/i.test(nameLower)) {
+    return 'Forestry & Agri Office';
+  }
   if (tags.office === 'agriculture') return 'Agriculture Office';
-  if (tags.amenity === 'veterinary') return 'Veterinary Hospital';
-  if (tags.shop === 'dairy') return 'Dairy Center';
+  if (
+    tags.office === 'cooperative' ||
+    /\b(cooperative|co-operative|pacs|tapcms|tapmcs|bagayatdar|sahakar|sahakari)\b/i.test(nameLower)
+  ) {
+    return 'Agricultural Cooperative Society';
+  }
+  if (tags.amenity === 'veterinary' || /\b(veterinary|pashu)\b/i.test(nameLower)) {
+    return 'Veterinary Hospital';
+  }
+  if (tags.shop === 'dairy' || /\b(dairy|milk union|nandini|kmf)\b/i.test(nameLower)) return 'Dairy Center';
+  if (tags.shop === 'spices' || tags.shop === 'country_store' || tags.shop === 'organic') {
+    return 'Agri Produce & Spice Store';
+  }
   if (tags.shop === 'farm') return 'Farm Produce & Supply';
+  if (['college', 'university', 'school'].includes(tags.amenity || '')) return 'Agricultural Institute / College';
+  if (['orchard', 'farmland', 'farmyard'].includes(tags.landuse || '')) {
+    return tags.crop ? `Crop Farm (${tags.crop.split(';')[0]})` : 'Government / Research Farm';
+  }
   if (category === 'mandi') return 'APMC Market Yard';
   if (category === 'rsk') return 'Agriculture Department / RSK';
   if (category === 'kvk') return 'Agri Research / Soil Lab';
@@ -2209,8 +2424,49 @@ function formatOsmPrimaryType(tags: Record<string, string>, category: string | n
 
 const OVERPASS_ENDPOINTS = [
   'https://overpass.openstreetmap.fr/api/interpreter',
+  'https://maps.vk.com/osm/tools/overpass/api/interpreter',
   'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+  'https://overpass-api.de/api/interpreter',
+  'https://z.overpass-api.de/api/interpreter',
+  'https://lz4.overpass-api.de/api/interpreter',
 ];
+
+const overpassCooldownUntil = new Map<string, number>();
+const overpassHealthScore = new Map<string, number>();
+let lastFrOverpassAt = 0;
+let frOverpassSlotChain: Promise<void> = Promise.resolve();
+
+function waitForFrOverpassSlot(): Promise<void> {
+  const next = frOverpassSlotChain.then(async () => {
+    const now = Date.now();
+    const waitMs = 2200 - (now - lastFrOverpassAt);
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+    lastFrOverpassAt = Date.now();
+  });
+  frOverpassSlotChain = next.catch(() => {});
+  return next;
+}
+
+function adjustOverpassHealth(endpoint: string, delta: number): void {
+  const prev = overpassHealthScore.get(endpoint) ?? 0;
+  overpassHealthScore.set(endpoint, Math.max(-10, Math.min(10, prev + delta)));
+}
+
+function parseRetryAfterMs(headerVal: string | null, fallbackMs: number): number {
+  if (!headerVal) return fallbackMs;
+  const secs = Number(headerVal);
+  if (Number.isFinite(secs) && secs > 0) {
+    return Math.min(Math.max(secs * 1000, fallbackMs), 90000);
+  }
+  const dateMs = Date.parse(headerVal);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) return Math.min(Math.max(delta, fallbackMs), 90000);
+  }
+  return fallbackMs;
+}
 
 type OverpassElement = {
   type: 'node' | 'way' | 'relation';
@@ -2223,53 +2479,191 @@ type OverpassElement = {
 
 async function queryOverpassWithFallback(
   query: string,
-  timeoutMs = 17000
+  timeoutMs = 14000,
+  maxAttempts = 2
 ): Promise<{
   ok: boolean;
   status: number;
   elements: OverpassElement[];
+  wasBusyFast?: boolean;
   error?: string;
 }> {
-  const runOnce = async (ms: number): Promise<OverpassElement[]> => {
+  const runOnce = async (ms: number, attemptIdx: number): Promise<OverpassElement[]> => {
     const controller = new AbortController();
     const timeoutTimer = setTimeout(() => controller.abort(), ms);
 
     const attemptEndpoint = async (endpoint: string): Promise<OverpassElement[]> => {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-          'User-Agent': OSM_USER_AGENT,
-          Accept: 'application/json',
-        },
-        body: `data=${encodeURIComponent(query)}`,
-        signal: controller.signal,
-      });
-
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+      if (endpoint.includes('overpass.openstreetmap.fr')) {
+        await waitForFrOverpassSlot();
+        if (controller.signal.aborted) {
+          throw new Error('Aborted');
+        }
       }
 
-      const json = (await res.json().catch(() => null)) as {
-        elements?: OverpassElement[];
-        remark?: string;
-      } | null;
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'User-Agent': OSM_USER_AGENT,
+            Accept: 'application/json',
+          },
+          body: `data=${encodeURIComponent(query)}`,
+          signal: controller.signal,
+        });
 
-      if (!json || !Array.isArray(json.elements)) {
-        throw new Error('Invalid Overpass JSON');
-      }
-      if (json.remark && json.elements.length === 0) {
-        throw new Error(`Overpass runtime remark: ${json.remark}`);
-      }
+        if (!res.ok) {
+          if (res.status === 429) {
+            const retryMs = parseRetryAfterMs(res.headers.get('retry-after'), 25000);
+            overpassCooldownUntil.set(endpoint, Date.now() + retryMs);
+            adjustOverpassHealth(endpoint, -4);
+          } else if (res.status === 502 || res.status === 503 || res.status === 504) {
+            overpassCooldownUntil.set(endpoint, Date.now() + 5000);
+            adjustOverpassHealth(endpoint, -2);
+          } else {
+            overpassCooldownUntil.set(endpoint, Date.now() + 8000);
+            adjustOverpassHealth(endpoint, -2);
+          }
+          throw new Error(`HTTP ${res.status}`);
+        }
 
-      return json.elements;
+        const rawText = await res.text();
+        const trimmed = rawText.trimStart();
+        if (!trimmed || trimmed.startsWith('<')) {
+          overpassCooldownUntil.set(endpoint, Date.now() + 45000);
+          adjustOverpassHealth(endpoint, -5);
+          throw new Error('Non-JSON HTML/XML response from Overpass mirror');
+        }
+
+        let json: { elements?: OverpassElement[]; remark?: string } | null = null;
+        try {
+          json = JSON.parse(trimmed) as { elements?: OverpassElement[]; remark?: string };
+        } catch {
+          overpassCooldownUntil.set(endpoint, Date.now() + 12000);
+          adjustOverpassHealth(endpoint, -3);
+          throw new Error('Invalid Overpass JSON');
+        }
+
+        if (!json || !Array.isArray(json.elements)) {
+          adjustOverpassHealth(endpoint, -2);
+          throw new Error('Missing Overpass elements array');
+        }
+        if (json.remark && json.elements.length === 0) {
+          adjustOverpassHealth(endpoint, -2);
+          throw new Error(`Overpass runtime remark: ${json.remark}`);
+        }
+
+        adjustOverpassHealth(endpoint, 2);
+        return json.elements;
+      } catch (err) {
+        if (!controller.signal.aborted && (err instanceof TypeError || (err instanceof Error && err.name === 'TimeoutError'))) {
+          overpassCooldownUntil.set(endpoint, Date.now() + 4000);
+          adjustOverpassHealth(endpoint, -2);
+        }
+        throw err;
+      }
     };
 
     try {
-      const elements = await Promise.any(OVERPASS_ENDPOINTS.map((ep) => attemptEndpoint(ep)));
-      clearTimeout(timeoutTimer);
-      controller.abort();
-      return elements;
+      const now = Date.now();
+      const sorted = [...OVERPASS_ENDPOINTS].sort((a, b) => {
+        const aCool = Math.max(0, (overpassCooldownUntil.get(a) ?? 0) - now);
+        const bCool = Math.max(0, (overpassCooldownUntil.get(b) ?? 0) - now);
+        const aReady = aCool === 0;
+        const bReady = bCool === 0;
+        if (aReady !== bReady) return aReady ? -1 : 1;
+        if (!aReady && !bReady && aCool !== bCool) return aCool - bCool;
+        return (overpassHealthScore.get(b) ?? 0) - (overpassHealthScore.get(a) ?? 0);
+      });
+
+      const healthyPool = sorted.filter((ep) => (overpassCooldownUntil.get(ep) ?? 0) <= now);
+      const basePool = healthyPool.length >= 2 ? healthyPool : sorted;
+      // Rotate starting point across retry attempts so retries try distinct mirrors
+      const rotated =
+        attemptIdx > 0 && basePool.length > 1
+          ? [...basePool.slice(attemptIdx % basePool.length), ...basePool.slice(0, attemptIdx % basePool.length)]
+          : basePool;
+      const mirrors = rotated.slice(0, Math.min(4, rotated.length));
+
+      // Staggered sequential hedging: start top mirror at t=0, launch backups after 1600ms/3400ms OR immediately if prior fails fast
+      return await new Promise<OverpassElement[]>((resolve, reject) => {
+        let settled = false;
+        let activeCount = 0;
+        let nextIdx = 0;
+        let completedFailures = 0;
+        let staggerTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const cleanup = () => {
+          if (staggerTimer) clearTimeout(staggerTimer);
+          clearTimeout(timeoutTimer);
+        };
+
+        const launchNext = () => {
+          if (settled || controller.signal.aborted || nextIdx >= mirrors.length) {
+            if (!settled && completedFailures >= mirrors.length) {
+              cleanup();
+              reject(new Error('All Overpass mirrors failed'));
+            }
+            return;
+          }
+
+          const ep = mirrors[nextIdx++];
+          activeCount++;
+          attemptEndpoint(ep).then(
+            (elements) => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              controller.abort();
+              resolve(elements);
+            },
+            () => {
+              activeCount--;
+              completedFailures++;
+              if (settled) return;
+              if (completedFailures >= mirrors.length) {
+                settled = true;
+                cleanup();
+                reject(new Error('All Overpass mirrors failed'));
+                return;
+              }
+              // Prior mirror failed fast -> trigger next mirror immediately
+              if (nextIdx < mirrors.length) {
+                if (staggerTimer) clearTimeout(staggerTimer);
+                launchNext();
+              }
+            }
+          );
+
+          if (nextIdx < mirrors.length) {
+            const delayMs = nextIdx === 1 ? 1600 : 1800;
+            staggerTimer = setTimeout(() => {
+              if (!settled && !controller.signal.aborted) {
+                launchNext();
+              }
+            }, delayMs);
+          }
+        };
+
+        controller.signal.addEventListener(
+          'abort',
+          () => {
+            if (!settled) {
+              settled = true;
+              cleanup();
+              reject(new Error('Overpass attempt timed out'));
+            }
+          },
+          { once: true }
+        );
+
+        launchNext();
+        if (activeCount === 0 && !settled) {
+          settled = true;
+          cleanup();
+          reject(new Error('No Overpass mirrors configured'));
+        }
+      });
     } catch (err) {
       clearTimeout(timeoutTimer);
       controller.abort();
@@ -2277,13 +2671,16 @@ async function queryOverpassWithFallback(
     }
   };
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const tStart = Date.now();
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const elements = await runOnce(attempt === 0 ? timeoutMs : Math.min(timeoutMs, 13000));
+      const attemptMs = attempt === 0 ? timeoutMs : Math.min(timeoutMs, 14000);
+      const elements = await runOnce(attemptMs, attempt);
       return { ok: true, status: 200, elements };
     } catch {
-      if (attempt === 0) {
-        await new Promise((resolve) => setTimeout(resolve, 400));
+      if (attempt + 1 < maxAttempts) {
+        const backoffMs = (attempt === 0 ? 500 : 1200) + Math.floor(Math.random() * 350);
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
       }
     }
   }
@@ -2292,6 +2689,7 @@ async function queryOverpassWithFallback(
     ok: false,
     status: 504,
     elements: [],
+    wasBusyFast: Date.now() - tStart < 4000,
     error: 'OpenStreetMap Overpass mirrors timed out or were busy. Please retry.',
   };
 }
@@ -2303,24 +2701,129 @@ function getNominatimSearchQueriesForCategory(
 ): string[] {
   switch (category) {
     case 'mandi':
-      return compact ? ['APMC', 'Mandi'] : ['APMC', 'Mandi', 'Krishi Utpanna'];
+      return compact
+        ? ['[amenity=marketplace]', 'APMC', 'Mandi']
+        : ['[amenity=marketplace]', 'APMC', 'Mandi', 'Market Yard', 'Vegetable Market', 'Krishi Upaj', 'Santhe'];
     case 'rsk':
-      return compact ? ['Raitha Samparka', 'Agriculture Office'] : ['Raitha Samparka', 'Agriculture Office', 'Krishi Bhavan'];
+      return compact
+        ? ['[office=agriculture]', 'Agriculture Office', 'Raitha Samparka']
+        : ['[office=agriculture]', 'Agriculture Office', 'Department of Agriculture', 'Department of Horticulture', 'Raitha Samparka', 'Krishi Bhavan', 'Sericulture', 'TAPCMS'];
     case 'kvk':
-      return compact ? ['Krishi Vigyan', 'Agricultural Research'] : ['Krishi Vigyan', 'Agricultural Research', 'Soil Testing'];
+      return compact
+        ? ['Krishi Vigyan', 'Krishi Vignana', 'Soil Testing', 'Agricultural Sciences']
+        : ['Krishi Vigyan', 'Krishi Vignana', 'KVK', 'Soil Testing', 'Agricultural Research', 'Agricultural Sciences', 'College of Agriculture', 'Soil Survey'];
     case 'seeds':
-      return compact ? ['Agro', 'Fertilizer'] : ['Agro', 'Fertilizer', 'Seed'];
+      return compact
+        ? ['[shop=agrarian]', 'Fertilizer', 'Seeds']
+        : ['[shop=agrarian]', 'Fertilizer', 'Seeds', 'Agro', 'Pesticide', 'Krishi Kendra', 'Beej'];
     case 'machinery':
-      return compact ? ['Tractor', 'Agricultural Machinery'] : ['Tractor', 'Agricultural Machinery', 'Irrigation'];
+      return compact
+        ? ['[shop=tractor]', 'Tractor', 'Agricultural Machinery']
+        : ['[shop=tractor]', '[shop=agricultural_machinery]', '[craft=agricultural_engines]', 'Tractor', 'Tractors', 'John Deere', 'Agricultural Machinery', 'Drip Irrigation'];
     default: {
+      const rawJoined = queryList.join(' ').trim();
+      if (!rawJoined || BROAD_AGRI_SEARCH_RE.test(rawJoined)) {
+        return compact
+          ? ['[amenity=marketplace]', '[shop=garden_centre]', 'APMC']
+          : ['[amenity=marketplace]', '[shop=garden_centre]', '[amenity=veterinary]', '[landuse=plant_nursery]', 'APMC', 'Agro'];
+      }
       const cleaned = queryList
         .flatMap((q) => q.split(/[,/]+/))
         .map((s) => s.trim())
         .filter((s) => s.length >= 2)
-        .slice(0, compact ? 2 : 3);
-      return cleaned.length > 0 ? cleaned : ['APMC', 'Krishi'];
+        .slice(0, compact ? 2 : 5);
+      const lower = rawJoined.toLowerCase();
+      if (lower.includes('vet') && !cleaned.includes('[amenity=veterinary]')) {
+        cleaned.unshift('[amenity=veterinary]');
+      }
+      if ((lower.includes('dairy') || lower.includes('milk')) && !cleaned.includes('[shop=dairy]')) {
+        cleaned.push('[shop=dairy]');
+      }
+      return cleaned.length > 0 ? cleaned.slice(0, compact ? 3 : 6) : ['[amenity=marketplace]', 'APMC'];
     }
   }
+}
+
+function getPhotonSearchQueriesForCategory(
+  category: string | null,
+  queryList: string[]
+): string[] {
+  switch (category) {
+    case 'mandi':
+      return ['APMC', 'Mandi', 'Market Yard', 'Vegetable Market'];
+    case 'rsk':
+      return ['Agriculture Office', 'Raitha Samparka', 'Department of Horticulture', 'Krishi Bhavan'];
+    case 'kvk':
+      return ['Krishi Vigyan', 'Krishi Vignana', 'Soil Testing', 'Agricultural Research'];
+    case 'seeds':
+      return ['Agro', 'Fertilizer', 'Seeds', 'Pesticide'];
+    case 'machinery':
+      return ['Tractor', 'Tractors', 'Agricultural Machinery', 'John Deere'];
+    default: {
+      const rawJoined = queryList.join(' ').trim();
+      if (!rawJoined || BROAD_AGRI_SEARCH_RE.test(rawJoined)) {
+        return ['APMC', 'Agro', 'Tractor'];
+      }
+      const cleaned = queryList
+        .flatMap((q) => q.split(/[,/]+/))
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 2)
+        .slice(0, 3);
+      return cleaned.length > 0 ? cleaned : ['APMC', 'Agro'];
+    }
+  }
+}
+
+function hasExplicitAgriOsmTag(tags: Record<string, string>): boolean {
+  return (
+    tags.amenity === 'marketplace' ||
+    tags.amenity === 'cold_storage' ||
+    tags.industrial === 'cold_storage' ||
+    tags.industrial === 'mill' ||
+    tags.industrial === 'agro' ||
+    tags.amenity === 'veterinary' ||
+    tags.amenity === 'research_institute' ||
+    tags.office === 'agriculture' ||
+    tags.office === 'forestry' ||
+    tags.office === 'cooperative' ||
+    tags.shop === 'agrarian' ||
+    tags.shop === 'agricultural_machinery' ||
+    tags.shop === 'tractor' ||
+    tags.shop === 'farm' ||
+    tags.shop === 'garden_centre' ||
+    tags.shop === 'organic' ||
+    tags.craft === 'agricultural_engines' ||
+    tags.craft === 'gristmill' ||
+    tags.landuse === 'plant_nursery'
+  );
+}
+
+function extractOsmElementName(
+  tags: Record<string, string>,
+  category: string | null,
+  meta: { village: string | null; district: string | null }
+): string {
+  const direct = (
+    tags['name:en'] ||
+    tags.name ||
+    tags['name:kn'] ||
+    tags['name:hi'] ||
+    tags['official_name'] ||
+    tags['alt_name'] ||
+    tags['short_name'] ||
+    tags.brand ||
+    tags.operator ||
+    ''
+  ).trim();
+  if (direct) return direct;
+
+  if (hasExplicitAgriOsmTag(tags)) {
+    const label = formatOsmPrimaryType(tags, category);
+    const placeSuffix = meta.village || meta.district;
+    return placeSuffix ? `${label} (${placeSuffix})` : label;
+  }
+
+  return '';
 }
 
 function isRelevantOsmPlace(opts: {
@@ -2335,10 +2838,28 @@ function isRelevantOsmPlace(opts: {
   const cat = (opts.osmCategory || '').toLowerCase();
   const typ = (opts.osmType || '').toLowerCase();
   const tags = opts.tags || {};
-  const customJoined = (opts.queryList || []).join(' ').toLowerCase();
-  const wantsVetOrDairy =
+  const customJoined = (opts.queryList || []).join(' ').trim().toLowerCase();
+  const isBroadCustom =
     opts.category === null &&
-    /\b(vet|veterinary|animal|livestock|cattle|dairy|milk)\b/i.test(customJoined);
+    (!customJoined ||
+      /^(all|agriculture|agricultural|agri|farm|farmer|farmers|services|service|other|krishi|kisan|raitha)$/i.test(
+        customJoined
+      ) ||
+      BROAD_AGRI_SEARCH_RE.test(customJoined));
+  const wantsVetOrDairy =
+    opts.category === 'rsk' ||
+    (opts.category === null &&
+      (isBroadCustom || /\b(vet|veterinary|animal|livestock|cattle|dairy|milk)\b/i.test(customJoined)));
+  const isVetName = /\b(vet|veterinary|pashu|animal husbandry|livestock|cattle)\b/i.test(opts.name);
+  const isAgriEduName =
+    /\b(agricult[a-z]*|krishi|horticult[a-z]*|forestry|veterinary|sericult[a-z]*|fisheries|farm science|kvk)\b/i.test(
+      opts.name
+    );
+  const isAgriNamedLanduse =
+    /\b(government|research|seed|seeds|fertil|agro|kvk|horticult|sericult|agricultural farm|krishi|zars|tractor|tractors|john deere|vst tillers)\b/i.test(
+      opts.name
+    );
+  const hasCropOrProduce = Boolean(tags.crop || tags.produce) && opts.category === null;
 
   if (/^(sh|nh|mdr)\s*-?\d+$/i.test(opts.name.trim())) {
     return false;
@@ -2348,38 +2869,64 @@ function isRelevantOsmPlace(opts: {
     tags.place ||
     tags.boundary ||
     tags.highway ||
+    tags.barrier ||
     tags.waterway ||
     tags.railway ||
     tags.natural ||
     tags.man_made === 'water_well' ||
     tags.man_made === 'water_tower' ||
     tags.man_made === 'pump' ||
+    tags.man_made === 'bridge' ||
     tags.public_transport ||
     tags.bus === 'yes' ||
     tags.landuse === 'residential' ||
-    tags.landuse === 'farmland' ||
-    ['place', 'boundary', 'highway', 'waterway', 'railway', 'natural', 'public_transport', 'man_made'].includes(cat) ||
-    /^(pump|hand\s*pump|water\s*pump|water\s*tank|borewell)$/i.test(opts.name.trim())
+    (['farmland', 'orchard', 'farmyard'].includes(tags.landuse || '') &&
+      !isAgriNamedLanduse &&
+      !(tags.landuse !== 'farmyard' && hasCropOrProduce)) ||
+    ['place', 'boundary', 'highway', 'barrier', 'waterway', 'railway', 'natural', 'public_transport', 'man_made'].includes(cat) ||
+    /^(pump|hand\s*pump|water\s*pump|water\s*tank|borewell)$/i.test(opts.name.trim()) ||
+    (!tags.amenity &&
+      !tags.shop &&
+      !tags.office &&
+      !tags.craft &&
+      !tags.industrial &&
+      /\b(main road|cross road|road|street|lane|circle|junction|gate|bridge|flyover)\b$/i.test(opts.name.trim()))
   ) {
     return false;
   }
 
-  // Always exclude human healthcare clinics/hospitals/pharmacies; exclude veterinary unless custom veterinary search
-  if (
+  // Allow veterinary hospitals/clinics when requested, in RSK allied offices, or during broad agri discovery; exclude human healthcare
+  if (tags.amenity === 'veterinary' || typ === 'veterinary' || isVetName) {
+    if (!wantsVetOrDairy) {
+      return false;
+    }
+  } else if (
     tags.healthcare ||
     ['clinic', 'hospital', 'doctors', 'dentist', 'pharmacy'].includes(typ) ||
     ['clinic', 'hospital', 'doctors', 'dentist', 'pharmacy'].includes(tags.amenity || '')
   ) {
     return false;
   }
-  if (!wantsVetOrDairy && (typ === 'veterinary' || tags.amenity === 'veterinary')) {
-    return false;
+
+  // Allow explicitly named agricultural/horticulture/forestry schools & colleges
+  if (typ === 'school' || tags.amenity === 'school') {
+    if (!isAgriEduName) return false;
+  }
+
+  // Allow community_centre only if it is explicitly a farmer/Raitha/PACS/Krishi center
+  if (typ === 'community_centre' || tags.amenity === 'community_centre') {
+    if (
+      !/\b(raitha|raita|rytha|samparka|krishi|kisan|farmers|pacs|tapcms|cooperative|sahakar|agri)\b/i.test(
+        opts.name
+      )
+    ) {
+      return false;
+    }
   }
 
   if (
     [
       'fuel',
-      'school',
       'kindergarten',
       'childcare',
       'toilets',
@@ -2402,11 +2949,9 @@ function isRelevantOsmPlace(opts: {
       'canal',
       'river',
       'bicycle_rental',
-      'community_centre',
     ].includes(typ) ||
     [
       'fuel',
-      'school',
       'kindergarten',
       'childcare',
       'toilets',
@@ -2419,7 +2964,6 @@ function isRelevantOsmPlace(opts: {
       'fast_food',
       'bus_station',
       'bicycle_rental',
-      'community_centre',
     ].includes(tags.amenity || '') ||
     [
       'travel_agency',
@@ -2441,6 +2985,11 @@ function isRelevantOsmPlace(opts: {
       'poultry',
       'car',
       'motorcycle',
+      'stationery',
+      'beverages',
+      'gift',
+      'wine',
+      'alcohol',
     ].includes(tags.shop || '') ||
     tags.office === 'lawyer'
   ) {
@@ -2448,127 +2997,230 @@ function isRelevantOsmPlace(opts: {
   }
 
   if (
-    /\b(petrol|diesel|police station|mohalla|mandir|mandira|mandiram|temple|travels|passport seva|vidya kendra|kalyana kendra|kindergarten|play school|preschool|pre-school|nursery school|convent|montessori|daycare|creche|childcare|euro kids|hotel|resort|public toilet|bus stop|bus stand|bus station|brt station|metro station|railway station|bank|atm|primary health centre|health centre|maternity|infertility|mobile service|service centre|service center|advocate|lawyer|fine arts|car bazaar|car washing|denting|painting|watch repair|auto spare|bikes auto|egg center|egg centre|chicken|mutton|meat shop|first choice|used cars|automobiles)\b/i.test(
+    /\b(petrol|diesel|fuel station|gas pump|gas station|cng|lpg|hpcl|bpcl|iocl|indian oil|bharat petroleum|police station|mohalla|mandir|mandira|mandiram|temple|travels|passport seva|vidya kendra|kalyana kendra|kindergarten|play school|preschool|pre-school|nursery school|convent|montessori|daycare|creche|childcare|euro kids|hotel|resort|public toilet|bus stop|bus stand|bus station|brt station|metro station|railway station|bank|atm|primary health centre|health centre|maternity|infertility|mobile service|service centre|service center|advocate|lawyer|fine arts|car bazaar|car washing|denting|painting|watch repair|auto spare|bikes auto|egg center|egg centre|chicken|mutton|meat shop|first choice|used cars|automobiles|flyover|underpass|overpass|toll plaza|toll gate)\b/i.test(
       opts.name
     ) ||
-    (!wantsVetOrDairy && /\b(pet hospital|vet medical|veterinary|milk union|dairy farm)\b/i.test(opts.name))
+    (!/\b(paper|steel|textile|spinning|cotton|cement|pulp)\b/i.test(customJoined) &&
+      /\b(paper mills?|steel mills?|textile mills?|spinning mills?|cotton mills?|weaving mills?|rolling mills?|cement mills?|pulp mills?)\b/i.test(
+        opts.name
+      )) ||
+    (!/\bpet\b/i.test(customJoined) && /\b(pet clinic|pet hospital|pet shop|pet grooming|dog clinic|cat clinic)\b/i.test(opts.name)) ||
+    (!wantsVetOrDairy && /\b(vet medical|veterinary|milk union|dairy farm)\b/i.test(opts.name))
   ) {
     return false;
   }
 
-  // Strict per-category isolation so each of the 5 categories returns only its own relevant services
+  // Strict per-category relevance filters so each category shows ONLY its matching services
   switch (opts.category) {
     case 'mandi': {
       if (typ === 'attraction' && nameLower === 'market') return false;
-      if (/\b(fish market|meat market|mutton market|chicken market|poultry market|seafood market)\b/i.test(opts.name)) {
+      if (
+        tags.office === 'agriculture' ||
+        tags.office === 'research' ||
+        ['agrarian', 'tractor', 'agricultural_machinery', 'supermarket', 'convenience', 'grocery', 'department_store'].includes(
+          tags.shop || ''
+        )
+      ) {
         return false;
       }
       if (
-        /\b(mall|shopping complex|commercial complex|supermarket|hypermarket|bakery|textile|garment)\b/i.test(
+        /\b(fish market|meat market|mutton market|chicken market|poultry market|seafood market|stock market|share market|flea market|sunday market|night market|supermarket|hypermarket|mini market|minimarket|provision|kirana|general store|grocery|mall|shopping complex|commercial complex|bakery|textile|garment|cloth|saree|mobile|electronics|computer|bullion|jewellery|jewelry|diamond|footwear|shoe|leather|timber|marble|granite|scrap|furniture|mattress|book|stationery|wine|liquor|fruit stall|fruit shop|vegetable stall|fresh veg|vegs|juice|milk|dairy|nandini)\b/i.test(
           opts.name
         ) &&
-        !/\b(apmc|mandi|market yard|krishi|vegetable|fruit|grain)\b/i.test(opts.name)
-      ) {
-        return false;
-      }
-      if (
-        tags.amenity !== 'marketplace' &&
-        !/\b(apmc|mandi|mandis|market|santhe|rythu|uzhavar|krishi upaj|krishi utpanna|bazar samiti|bazaar samiti|tapmcs|tapcms)\b/i.test(opts.name)
-      ) {
-        return false;
-      }
-      break;
-    }
-    case 'rsk': {
-      if (
-        tags.office !== 'agriculture' &&
-        !/\b(raitha|raita|rytha|samparka|rythu bharosa|krishi bhavan|krishi bhawan|agriculture|agricultural|horticulture|horticultural|sericulture|krishi seva|kisan seva|farmers service|watershed|tapcms)\b/i.test(
+        !/\b(apmc|mandi|market yard|krishi upaj|krishi utpanna|wholesale market|agricultural produce|regulated market|rythu|uzhavar|santhe|sandhai)\b/i.test(
           opts.name
         )
       ) {
         return false;
       }
-      if (/\b(apmc|mandi|kvk|vigyan|tractor)\b/i.test(opts.name)) {
+      if (
+        /\b(road|rd|street|st|lane|cross)\b$/i.test(opts.name.trim()) &&
+        !/\b(market|mandi|apmc|santhe|sandhai|bazaar|bazar|yard|hopcoms)\b/i.test(opts.name)
+      ) {
+        return false;
+      }
+      const isWholesaleProduce =
+        tags.shop === 'wholesale' &&
+        /\b(apmc|mandi|market|fruit|vegetable|grain|agri|produce|spice|onion|potato|rice|cotton|turmeric|coconut|areca)\b/i.test(
+          opts.name
+        );
+      if (
+        tags.amenity !== 'marketplace' &&
+        !isWholesaleProduce &&
+        !/\b(apmc|a\.?p\.?m\.?c|mandi|mandis|market yard|krishi upaj|krishi utpanna|agricultural produce market|regulated market|wholesale market|vegetable market|fruit market|grain market|spice market|flower market|produce market|santhe|sandhai|rythu|uzhavar|bazar samiti|bazaar samiti|tapcms|tapmcs|bagayatdar|hopcoms)\b/i.test(
+          opts.name
+        )
+      ) {
         return false;
       }
       break;
     }
+
+    case 'rsk': {
+      // Strictly Agriculture department offices and farmer service centres (no forest offices, vet clinics, mandis, labs, or tractor dealers)
+      if (
+        tags.office === 'forestry' ||
+        tags.amenity === 'veterinary' ||
+        tags.amenity === 'marketplace' ||
+        ['agrarian', 'tractor', 'agricultural_machinery', 'farm', 'garden_centre', 'dairy'].includes(tags.shop || '') ||
+        (tags.landuse === 'greenhouse_horticulture' &&
+          !/\b(department|directorate|horticulture|agriculture|government|raitha|krishi)\b/i.test(opts.name)) ||
+        /\b(apmc|mandi|market yard|kvk|krishi vigyan|krishi vignana|soil testing|soil lab|research|college|university|school|tractor|machinery|cold storage|rice mill|sugar|forestry|forest office|range forest|veterinary|pashu|pet clinic|seed shop|fertilizer|fertiliser|pesticide|nursery|dairy|credit|urban|housing|employees|bank|export|kappec|bcehc)\b/i.test(
+          opts.name
+        )
+      ) {
+        return false;
+      }
+      const isValidAgriOfficeTag = tags.office === 'agriculture';
+      if (
+        !isValidAgriOfficeTag &&
+        !/\b(raitha|raita|rytha|samparka|rythu bharosa|krishi bhavan|krishi bhawan|agriculture office|agricultural office|department of agriculture|agriculture department|director of agriculture|horticulture department|department of horticulture|sericulture department|department of sericulture|krishi seva|kisan seva|farmers service|farmer service|agro clinic|pacs|tapcms|tapmcs|seva cooperative|watershed)\b|ಕೃಷಿ|ರೈತ|ತೋಟಗಾರಿಕೆ/i.test(
+          opts.name
+        )
+      ) {
+        return false;
+      }
+      break;
+    }
+
     case 'kvk': {
+      // Strictly KVK centres, soil testing laboratories and agricultural research centres
       if (
         tags.amenity === 'marketplace' ||
         typ === 'marketplace' ||
-        /\b(apmc|market committee|produce market|market yard|defence|military|pathology|diagnostic|diagnostics|blood|x-ray|ultrasound|dental|medical|civil dept|p g block|pg block|anthropological|vector borne)\b/i.test(
+        tags.office === 'forestry' ||
+        tags.landuse === 'forest' ||
+        ['agrarian', 'tractor', 'agricultural_machinery', 'farm', 'garden_centre'].includes(tags.shop || '') ||
+        /\b(apmc|mandi|market committee|produce market|market yard|export|kappec|raitha samparka|krishi bhavan|agriculture office|agricultural office|department of agriculture|sericulture department|horticulture department|forest office|tractor|machinery|fertilizer|fertiliser|pesticide|defence|military|pathology|diagnostic|diagnostics|blood|x-ray|ultrasound|dental|medical|civil dept|p g block|pg block|anthropological|vector borne|gate|library|hostel|canteen|mess|auditorium)\b/i.test(
           opts.name
-        )
+        ) ||
+        /\bforest$/i.test(opts.name.trim())
       ) {
         return false;
       }
-      if (
-        !/\b(krishi vigyan|krishi vignana|k\.?v\.?k|soil|agri|agriculture|agricultural|horticulture|horticultural|sericulture|forestry|icar|zars|agronomy|crop|seed testing|plant protection|farm science|vc farm|v\.c\. farm)\b/i.test(
+      const isKvkCore = /\b(krishi vigyan|krishi vignana|k\.?v\.?k|farm science|gkvk)\b/i.test(opts.name);
+      const isSoilOrSeedLab = /\b(soil testing|soil lab|soil laboratory|soil health|soil survey|landuse planning|land use planning|seed testing|plant protection|pesticide residue)\b/i.test(
+        opts.name
+      );
+      const isAgriResearchCenter =
+        (/\b(research|experiment|zars|icar|iihr|nbss|nbaa|uas|university|college|institute|training centre|training center|laboratory|lab)\b/i.test(
           opts.name
-        )
-      ) {
+        ) ||
+          tags.office === 'research' ||
+          ['research_institute', 'laboratory'].includes(tags.amenity || '')) &&
+        /\b(agricult[a-z]*|krishi|horticult[a-z]*|sericult[a-z]*|silkworm|forestry|wood science|agronomy|crop|seed|seeds|soil|farm|farms|fisheries|veterinary)\b/i.test(
+          `${opts.name} ${tags.research || ''} ${tags.subject || ''} ${tags.description || ''}`
+        );
+      if (!isKvkCore && !isSoilOrSeedLab && !isAgriResearchCenter) {
         return false;
       }
       break;
     }
+
     case 'seeds': {
+      // Strictly seed shops, fertilizer dealers and agricultural supply stores
       if (
-        /\b(egg|chicken|meat|fish|poultry|juice|h\.?p\.?m\.?c|bakery|sweet|cafe|hotel|apmc|mandi|play school|preschool|pre-school|childcare|daycare|creche)\b/i.test(
+        ['dairy', 'spices', 'tea', 'coffee', 'organic', 'fruits', 'vegetables', 'greengrocer', 'country_store', 'tractor', 'agricultural_machinery'].includes(
+          tags.shop || ''
+        ) ||
+        /\b(egg|chicken|meat|mutton|fish|poultry|milk|dairy|nandini|kmf|fruit|vegetable|veg|juice|h\.?p\.?m\.?c|bakery|sweet|cafe|coffee|tea|spices?|masala|grocery|supermarket|provision|eco shop|ecoshop|ecotourism|eco-tourism|tourism|farm stay|homestay|flower decor|florist|bouquet|gift|landscaping|park|cubbon|apmc|mandi|market yard|tractor|harvester|machinery|implements|rice mill|flour mill|sugar|agriculture office|department|kvk|vigyan|vignana|college|university|play school|preschool|pre-school|childcare|daycare|creche|thermodyne|boiler|engineering|software|packaging|pack pvt|pack private|agropak|agro links|resort|builders|developers|real estate|exports)\b/i.test(
           opts.name
-        )
+        ) ||
+        (tags.amenity === 'marketplace' && !/\b(fertilizer|fertiliser|seed|seeds|pesticide|beej|khad)\b/i.test(opts.name)) ||
+        (tags.office === 'research' && !/\b(seed|seeds|fertilizer|fertiliser|pesticide)\b/i.test(opts.name)) ||
+        (/\b(rice traders?|paddy traders?|grain traders?|dal traders?)\b/i.test(opts.name) &&
+          !/\b(seed|seeds|fertil[a-z]*|agro|pesticide)\b/i.test(opts.name))
       ) {
         return false;
       }
-      const isPureMachinery =
-        /\b(tractor|harvester)\b/i.test(opts.name) &&
-        !/\b(agro|seed|seeds|fertil|pesticide|beej|khad|nursery)\b/i.test(opts.name);
-      if (isPureMachinery) return false;
-      if (
-        tags.shop !== 'agrarian' &&
-        tags.shop !== 'garden_centre' &&
-        tags.landuse !== 'plant_nursery' &&
-        !/\b(agro|seed|seeds|fertilizer|fertilizers|fertiliser|fertilisers|pesticide|pesticides|beej|khad|krishi kendra|agri center|agri centre|kisan kendra|kissan|plant nursery|forest nursery|central nursery|nursery|sapling)\b/i.test(
+      const hasSupplyName =
+        /\b(seed|seeds|fertilizer|fertilizers|fertiliser|fertilisers|pesticide|pesticides|insecticide|herbicide|fungicide|beej|khad|agro|agri input|agri clinic|agri center|agri centre|krishi kendra|kisan kendra|kissan kendra|raitha kendra|crop care|crop protection|plant protection|biofertilizer|bio fertilizer|micronutrient|bagayatdar|tapcms|tapmcs|pacs)\b/i.test(
           opts.name
-        )
-      ) {
+        );
+      const isGardenSupplyOnly =
+        tags.shop === 'garden_centre' &&
+        /\b(seed|seeds|fertil|agro|agri|sapling|nursery)\b/i.test(opts.name);
+      if (tags.shop !== 'agrarian' && !hasSupplyName && !isGardenSupplyOnly) {
         return false;
       }
       break;
     }
+
     case 'machinery': {
+      // Strictly tractor showrooms, tractor dealers, agricultural machinery shops, equipment rentals and farm equipment suppliers
       if (
-        /\b(creation|fashion|tailor|boutique|salon|bakery|textile|apmc|mandi|seed|fertilizer|nursery|kvk|soil|automobiles|cars|wheels|two wheeler|motorcycle|scooter)\b/i.test(
+        ['gristmill', 'blacksmith'].includes(tags.craft || '') ||
+        ['cold_storage', 'mill', 'agro'].includes(tags.industrial || '') ||
+        tags.amenity === 'cold_storage' ||
+        tags.amenity === 'marketplace' ||
+        ['agrarian', 'supermarket', 'convenience', 'medical_supply', 'pharmacy', 'tailor'].includes(tags.shop || '') ||
+        /\b(sugar|sugars|sugar factory|sugar mill|distillery|distilleries|brewery|paddy|rice mill|flour mill|dal mill|oil mill|saw mill|jaggery|gristmill|cold storage|godown|warehouse|fci|spinning|textile|paper mill|cement|steel|food processing|government|department|directorate|commissionerate|office|raitha samparka|krishi bhavan|apmc|mandi|market|kvk|vigyan|vignana|soil|research|college|university|school|seed|fertilizer|fertiliser|pesticide|nursery|dairy|veterinary|skoda|ducati|byd|hyundai|maruti|suzuki|tata motors|kia|honda cars|hero|bajaj|tvs|yamaha|royal enfield|automobiles|cars|two wheeler|motorcycle|scooter|creation|fashion|tailor|boutique|salon|bakery|supermarket|hypermarket|medical|pharmacy|business park|house|hospital|restaurant|hotel)\b/i.test(
           opts.name
         )
       ) {
         return false;
       }
       if (
-        tags.craft !== 'agricultural_engines' &&
-        tags.shop !== 'agricultural_machinery' &&
-        tags.shop !== 'tractor' &&
-        !/\b(tractor|tractors|agri equipment|agro machinery|agricultural machinery|agricultural implements|farm machinery|farm equipment|krishi yantra|kisan yantra|rotavator|harvester|thresher|power tiller|sprayer|drip irrigation|sprinkler|irrigation|submersible pump|agricultural pump|pump set|john deere|swaraj|sonalika|kubota|eicher|tafe|farmtrac|mahindra|massey ferguson|new holland|escorts|powertrac|vst|kirloskar|jain irrigation|netafim|chaff cutter|machine tools)\b/i.test(
+        ['car', 'motorcycle'].includes(tags.shop || '') &&
+        !/\b(tractor|tractors|agricultural|farm machinery|farm equipment|rotavator|harvester|power tiller)\b/i.test(
           opts.name
         )
       ) {
+        return false;
+      }
+      const isExplicitMachineryTag =
+        tags.shop === 'tractor' ||
+        tags.shop === 'agricultural_machinery' ||
+        tags.craft === 'agricultural_engines';
+      const hasMachineryName =
+        /\b(tractor|tractors|tractor showroom|tractor dealer|tractor agency|tractor spares|tractor service|agri equipment|agro equipment|agricultural equipment|farm equipment|agro machinery|agri machinery|agricultural machinery|farm machinery|agricultural implements|farm implements|krishi yantra|kisan yantra|rotavator|harvester|thresher|power tiller|mini tiller|tillers|weeder|chaff cutter|brush cutter|power sprayer|agri sprayer|drip irrigation|sprinkler|irrigation|agri pump|submersible pump|joh[mn] deere|massey ferguson|new holland|farmtrac|powertrac|vst shakti|vst tillers|kubota tractor|sonalika|swaraj tractor|mahindra tractor|tafe tractor|eicher tractor|escorts tractor|captain tractor|preet tractor|equipment rental|machinery rental|tractor rental|custom hiring)\b/i.test(
+          opts.name
+        );
+      const hasBrandWithAgriContext =
+        /\b(kirloskar|mahindra|swaraj|sonalika|kubota|eicher|tafe|vst|jain|netafim)\b/i.test(opts.name) &&
+        /\b(tractor|tractors|agro|agri|agricultural|farm|pump|pumps|irrigation|drip|sprinkler|machinery|implements|tiller|tillers|equipment|yantra|engines|harvester)\b/i.test(
+          opts.name
+        );
+      if (!isExplicitMachineryTag && !hasMachineryName && !hasBrandWithAgriContext) {
         return false;
       }
       break;
     }
+
     default: {
-      // Custom search: verify query keyword or explicit custom tag match
+      // Broad custom agri searches accept all valid agri-tagged / agri-named POIs; specific custom searches check meaningful tokens
+      const isKnownAgriTag =
+        hasExplicitAgriOsmTag(tags) ||
+        ['dairy', 'spices', 'country_store', 'fruits', 'vegetables', 'greengrocer'].includes(
+          tags.shop || ''
+        ) ||
+        hasCropOrProduce;
+      if (isBroadCustom) {
+        const hasAgriName =
+          /\b(apmc|mandi|market|santhe|raitha|raita|krishi|agri|agro|seed|seeds|fertil[a-z]*|pesticide|nursery|tractor|machinery|irrigation|drip|pump|soil|kvk|veterinary|pashu|dairy|milk|cold storage|godown|warehouse|rice mill|flour mill|dal mill|oil mill|sugar mill|sugars|saw mill|jaggery|forest office|range forest|cooperative|pacs|tapcms|sahakar|sahakari|bagayatdar|horticult[a-z]*|sericult[a-z]*|forestry)\b/i.test(
+            opts.name
+          );
+        if (!isKnownAgriTag && !hasAgriName) {
+          return false;
+        }
+        break;
+      }
+
+      const stopWords = new Set(['all', 'other', 'services', 'service', 'nearby', 'near', 'shop', 'shops', 'center', 'centre', 'and', 'for']);
       const customTokens = customJoined
         .split(/[\s,/-]+/)
         .map((w) => w.trim())
-        .filter((w) => w.length >= 3);
+        .filter((w) => w.length >= 3 && !stopWords.has(w));
       if (customTokens.length > 0) {
-        const tagBlob = `${opts.name} ${tags.amenity || ''} ${tags.shop || ''} ${tags.office || ''} ${tags.industrial || ''} ${tags.craft || ''} ${typ} ${cat}`.toLowerCase();
+        const tagBlob = `${opts.name} ${tags.amenity || ''} ${tags.shop || ''} ${tags.office || ''} ${tags.industrial || ''} ${tags.craft || ''} ${tags.landuse || ''} ${tags.crop || ''} ${tags.produce || ''} ${typ} ${cat}`.toLowerCase();
         const matchesCustom = customTokens.some((tok) => {
           if (tagBlob.includes(tok)) return true;
           if (tok === 'cold' && (tags.amenity === 'cold_storage' || tags.industrial === 'cold_storage')) return true;
-          if ((tok === 'vet' || tok === 'veterinary') && tags.amenity === 'veterinary') return true;
+          if ((tok === 'vet' || tok === 'veterinary') && (tags.amenity === 'veterinary' || isVetName)) return true;
           if (tok === 'dairy' && (tags.shop === 'dairy' || tagBlob.includes('milk') || tagBlob.includes('kmf'))) return true;
+          if ((tok === 'coop' || tok === 'cooperative') && (tags.office === 'cooperative' || tagBlob.includes('pacs') || tagBlob.includes('tapcms') || tagBlob.includes('sahakar'))) return true;
+          if (tok === 'mill' && (tags.craft === 'gristmill' || tags.industrial === 'mill' || tagBlob.includes('mill') || tagBlob.includes('sugars'))) return true;
+          if ((tok === 'agri' || tok === 'agriculture' || tok === 'agricultural' || tok === 'farm' || tok === 'farmer') && isKnownAgriTag) return true;
           return false;
         });
         if (!matchesCustom) return false;
@@ -2580,7 +3232,7 @@ function isRelevantOsmPlace(opts: {
   return true;
 }
 
-function inferPrimaryTypeFromNominatim(
+function inferPrimaryTypeFromOsmPair(
   name: string,
   osmCategory: string,
   osmType: string,
@@ -2591,7 +3243,486 @@ function inferPrimaryTypeFromNominatim(
   if (osmCategory === 'shop') tags.shop = osmType;
   if (osmCategory === 'office') tags.office = osmType;
   if (osmCategory === 'industrial') tags.industrial = osmType;
+  if (osmCategory === 'craft') tags.craft = osmType;
+  if (osmCategory === 'landuse') tags.landuse = osmType;
   return formatOsmPrimaryType(tags, category);
+}
+
+type PhotonFeature = {
+  geometry?: { coordinates?: unknown };
+  properties?: {
+    osm_type?: string;
+    osm_id?: number;
+    osm_key?: string;
+    osm_value?: string;
+    name?: string;
+    street?: string;
+    housenumber?: string;
+    locality?: string;
+    district?: string;
+    city?: string;
+    county?: string;
+    state?: string;
+    countrycode?: string;
+    postcode?: string;
+  };
+};
+
+function parsePhotonFeatureToAgriPlace(
+  feat: PhotonFeature,
+  centerLat: number,
+  centerLng: number,
+  maxDistanceKm: number,
+  category: string | null,
+  queryList: string[]
+): AgriPlaceOutput | null {
+  const coords = Array.isArray(feat.geometry?.coordinates) ? feat.geometry.coordinates : [];
+  const elLng = Number(coords[0]);
+  const elLat = Number(coords[1]);
+  if (!Number.isFinite(elLat) || !Number.isFinite(elLng)) return null;
+
+  const props = feat.properties || {};
+  if (props.countrycode && props.countrycode.toUpperCase() !== 'IN') return null;
+
+  const name = (props.name || '').trim();
+  if (!name) return null;
+
+  const osmCategory = (props.osm_key || '').trim();
+  const osmTypeValue = (props.osm_value || '').trim();
+  const synthTags: Record<string, string> = { name };
+  if (osmCategory && osmTypeValue) {
+    synthTags[osmCategory] = osmTypeValue;
+  }
+
+  if (
+    !isRelevantOsmPlace({
+      name,
+      osmCategory,
+      osmType: osmTypeValue,
+      tags: synthTags,
+      category,
+      queryList,
+    })
+  ) {
+    return null;
+  }
+
+  const distKm = haversineDistanceKm(centerLat, centerLng, elLat, elLng);
+  if (!Number.isFinite(distKm) || distKm > maxDistanceKm) return null;
+
+  const rawType = (props.osm_type || 'N').toUpperCase();
+  const osmType = rawType === 'W' ? 'way' : rawType === 'R' ? 'relation' : 'node';
+  const osmId =
+    typeof props.osm_id === 'number' && Number.isFinite(props.osm_id)
+      ? props.osm_id
+      : Math.round(Math.abs(elLat * 1e6 + elLng * 1e6));
+
+  const village = cleanOsmLocTag(props.locality || props.district || props.city);
+  const district = cleanOsmLocTag(props.county || props.district);
+  const state = cleanOsmLocTag(props.state);
+  const addrParts = [
+    props.housenumber,
+    props.street,
+    props.locality,
+    props.district,
+    props.city,
+    props.county,
+    props.state,
+    props.postcode,
+  ]
+    .map((p) => (typeof p === 'string' ? p.trim() : ''))
+    .filter(Boolean);
+  const address =
+    addrParts.length > 0
+      ? Array.from(new Set(addrParts)).join(', ')
+      : `Map Coordinates (${elLat.toFixed(4)}, ${elLng.toFixed(4)})`;
+
+  return {
+    id: `${osmType}-${osmId}`,
+    name,
+    address,
+    village,
+    district,
+    state,
+    phone: null,
+    source: 'osm',
+    latitude: elLat,
+    longitude: elLng,
+    distanceKm: Number(distKm.toFixed(1)),
+    primaryType: inferPrimaryTypeFromOsmPair(name, osmCategory, osmTypeValue, category),
+    businessStatus: 'OPERATIONAL',
+    osmUri: `https://www.openstreetmap.org/${osmType}/${osmId}`,
+    directionsUri: `https://maps.openrouteservice.org/directions?n1=${elLat.toFixed(5)}&n2=${elLng.toFixed(5)}&n3=14&a=${centerLat.toFixed(5)},${centerLng.toFixed(5)},${elLat.toFixed(5)},${elLng.toFixed(5)}&b=0&c=0&k1=en-US&k2=km`,
+  };
+}
+
+async function fetchPhotonFeatures(urlStr: string, timeoutMs = 6000): Promise<{ ok: boolean; features: PhotonFeature[] }> {
+  try {
+    const res = await fetch(urlStr, {
+      headers: {
+        'User-Agent': OSM_USER_AGENT,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return { ok: false, features: [] };
+    const text = await res.text();
+    if (!text || text.trimStart().startsWith('<')) return { ok: false, features: [] };
+    const json = JSON.parse(text) as { features?: PhotonFeature[] };
+    if (!Array.isArray(json?.features)) return { ok: false, features: [] };
+    return { ok: true, features: json.features };
+  } catch {
+    return { ok: false, features: [] };
+  }
+}
+
+async function searchOsmPlacesViaPhotonCenterAndKeywords(opts: {
+  lat: number;
+  lng: number;
+  radiusMeters: number;
+  category: string | null;
+  queryList: string[];
+}): Promise<{
+  ok: boolean;
+  places: AgriPlaceOutput[];
+  surroundingNodes: Array<{ name: string; lat: number; lng: number }>;
+}> {
+  const { lat, lng, radiusMeters, category, queryList } = opts;
+  const maxDistanceKm = radiusMeters / 1000;
+  const dLat = radiusMeters / 111320;
+  const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+  const dLng = radiusMeters / (111320 * cosLat);
+  const bbox = `${(lng - dLng).toFixed(5)},${(lat - dLat).toFixed(5)},${(lng + dLng).toFixed(5)},${(lat + dLat).toFixed(5)}`;
+
+  const searchTerms = getPhotonSearchQueriesForCategory(category, queryList);
+  const revRadiusKm = Math.min(Math.max(3, Math.round(maxDistanceKm)), 45);
+  const reverseUrl = `https://photon.komoot.io/reverse?lat=${lat.toFixed(5)}&lon=${lng.toFixed(5)}&limit=50&radius=${revRadiusKm}`;
+
+  const keywordUrls = searchTerms.map((term) => {
+    const u = new URL('https://photon.komoot.io/api/');
+    u.searchParams.set('q', term);
+    u.searchParams.set('bbox', bbox);
+    u.searchParams.set('lat', lat.toFixed(5));
+    u.searchParams.set('lon', lng.toFixed(5));
+    u.searchParams.set('limit', '50');
+    return u.toString();
+  });
+
+  const revRes = await fetchPhotonFeatures(reverseUrl, 4500);
+  const kwResponses: Array<{ ok: boolean; features: PhotonFeature[] }> = [];
+  for (let i = 0; i < keywordUrls.length; i += 3) {
+    const batch = await Promise.all(keywordUrls.slice(i, i + 3).map((u) => fetchPhotonFeatures(u, 4500)));
+    kwResponses.push(...batch);
+  }
+
+  let anyOk = revRes.ok;
+  const places: AgriPlaceOutput[] = [];
+  const surroundingNodes: Array<{ name: string; lat: number; lng: number }> = [];
+
+  for (const feat of revRes.features) {
+    const props = feat.properties || {};
+    const coords = Array.isArray(feat.geometry?.coordinates) ? feat.geometry.coordinates : [];
+    const fLng = Number(coords[0]);
+    const fLat = Number(coords[1]);
+    if (
+      props.osm_key === 'place' &&
+      ['village', 'hamlet', 'town', 'suburb', 'locality'].includes(props.osm_value || '') &&
+      props.name &&
+      Number.isFinite(fLat) &&
+      Number.isFinite(fLng)
+    ) {
+      const distKm = haversineDistanceKm(lat, lng, fLat, fLng);
+      if (distKm >= 1.2 && distKm <= maxDistanceKm * 0.92) {
+        surroundingNodes.push({ name: props.name.trim(), lat: fLat, lng: fLng });
+      }
+    }
+    const parsed = parsePhotonFeatureToAgriPlace(feat, lat, lng, maxDistanceKm, category, queryList);
+    if (parsed) places.push(parsed);
+  }
+
+  for (const kwRes of kwResponses) {
+    if (kwRes.ok) anyOk = true;
+    for (const feat of kwRes.features) {
+      const parsed = parsePhotonFeatureToAgriPlace(feat, lat, lng, maxDistanceKm, category, queryList);
+      if (parsed) places.push(parsed);
+    }
+  }
+
+  return { ok: anyOk, places, surroundingNodes };
+}
+
+async function searchOsmPlacesViaPhotonSurrounding(opts: {
+  lat: number;
+  lng: number;
+  radiusMeters: number;
+  category: string | null;
+  queryList: string[];
+  surroundingNodes: Array<{ name: string; lat: number; lng: number }>;
+}): Promise<{ ok: boolean; places: AgriPlaceOutput[] }> {
+  const { lat, lng, radiusMeters, category, queryList, surroundingNodes } = opts;
+  const maxDistanceKm = radiusMeters / 1000;
+  const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+  const isLargeRadius = maxDistanceKm >= 50;
+
+  const samplePoints: Array<{ lat: number; lng: number }> = [];
+  if (!isLargeRadius) {
+    for (const node of surroundingNodes) {
+      if (samplePoints.length >= 2) break;
+      const farEnough = samplePoints.every(
+        (p) => haversineDistanceKm(p.lat, p.lng, node.lat, node.lng) >= Math.min(2.5, maxDistanceKm * 0.25)
+      );
+      if (farEnough) {
+        samplePoints.push({ lat: node.lat, lng: node.lng });
+      }
+    }
+  }
+
+  // Add cardinal ring points inside the radius (all 4 outer ring quadrants at 50+ km; 2 points for smaller radii)
+  const targetPoints = isLargeRadius ? 4 : 2;
+  if (samplePoints.length < targetPoints && maxDistanceKm >= 3) {
+    const ringKm = isLargeRadius ? maxDistanceKm * 0.55 : Math.min(maxDistanceKm * 0.55, 20);
+    const dLatRing = (ringKm * 1000) / 111320;
+    const dLngRing = (ringKm * 1000) / (111320 * cosLat);
+    const cardinals = [
+      { lat: lat + dLatRing, lng },
+      { lat: lat - dLatRing, lng },
+      { lat, lng: lng + dLngRing },
+      { lat, lng: lng - dLngRing },
+    ];
+    for (const pt of cardinals) {
+      if (samplePoints.length >= targetPoints) break;
+      const farEnough = samplePoints.every(
+        (p) => haversineDistanceKm(p.lat, p.lng, pt.lat, pt.lng) >= Math.min(2.5, maxDistanceKm * 0.25)
+      );
+      if (farEnough) {
+        samplePoints.push(pt);
+      }
+    }
+  }
+
+  if (samplePoints.length === 0) {
+    return { ok: false, places: [] };
+  }
+
+  const subRadiusKm = isLargeRadius
+    ? Math.min(Math.round(maxDistanceKm * 0.5), 90)
+    : Math.min(Math.max(2, Math.round(maxDistanceKm * 0.55)), 25);
+  const primaryTerms = getPhotonSearchQueriesForCategory(category, queryList);
+  const primaryTerm = primaryTerms[0] || 'APMC';
+
+  const urlsToFetch: string[] = samplePoints.map(
+    (pt) => `https://photon.komoot.io/reverse?lat=${pt.lat.toFixed(5)}&lon=${pt.lng.toFixed(5)}&limit=45&radius=${subRadiusKm}`
+  );
+  if (isLargeRadius) {
+    const subDLat = (subRadiusKm * 1000) / 111320;
+    const subDLng = (subRadiusKm * 1000) / (111320 * cosLat);
+    for (const pt of samplePoints) {
+      const u = new URL('https://photon.komoot.io/api/');
+      u.searchParams.set('q', primaryTerm);
+      u.searchParams.set('lat', pt.lat.toFixed(5));
+      u.searchParams.set('lon', pt.lng.toFixed(5));
+      u.searchParams.set(
+        'bbox',
+        `${(pt.lng - subDLng).toFixed(4)},${(pt.lat - subDLat).toFixed(4)},${(pt.lng + subDLng).toFixed(4)},${(pt.lat + subDLat).toFixed(4)}`
+      );
+      u.searchParams.set('limit', '40');
+      urlsToFetch.push(u.toString());
+    }
+  }
+
+  const responses: Array<{ ok: boolean; features: PhotonFeature[] }> = [];
+  for (let i = 0; i < urlsToFetch.length; i += 4) {
+    const batch = await Promise.all(urlsToFetch.slice(i, i + 4).map((u) => fetchPhotonFeatures(u, 4500)));
+    responses.push(...batch);
+  }
+
+  let anyOk = false;
+  const places: AgriPlaceOutput[] = [];
+  for (const res of responses) {
+    if (res.ok) anyOk = true;
+    for (const feat of res.features) {
+      const parsed = parsePhotonFeatureToAgriPlace(feat, lat, lng, maxDistanceKm, category, queryList);
+      if (parsed) places.push(parsed);
+    }
+  }
+
+  return { ok: anyOk, places };
+}
+
+type OsmRawApiElement = {
+  type: 'node' | 'way' | 'relation';
+  id: number;
+  lat?: number;
+  lon?: number;
+  nodes?: number[];
+  members?: Array<{ type?: string; ref?: number }>;
+  tags?: Record<string, string>;
+};
+
+const osmTileCache = new Map<string, CacheEntry<{ elements: OverpassElement[]; coveredFullRadius: boolean }>>();
+const osmTileInFlight = new Map<string, Promise<{ elements: OverpassElement[]; coveredFullRadius: boolean }>>();
+
+async function fetchOsmMapTileOnce(
+  lat: number,
+  lng: number,
+  tileRadiusMeters: number
+): Promise<{ ok: boolean; status: number; elements: OverpassElement[] }> {
+  const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+  const dLat = Math.min(0.14, tileRadiusMeters / 111320);
+  const dLng = Math.min(0.14, tileRadiusMeters / (111320 * cosLat));
+  const bbox = `${(lng - dLng).toFixed(4)},${(lat - dLat).toFixed(4)},${(lng + dLng).toFixed(4)},${(lat + dLat).toFixed(4)}`;
+
+  try {
+    const res = await fetch(`https://api.openstreetmap.org/api/0.6/map.json?bbox=${bbox}`, {
+      headers: {
+        'User-Agent': OSM_USER_AGENT,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(9500),
+    });
+
+    if (!res.ok) {
+      return { ok: false, status: res.status, elements: [] };
+    }
+
+    const json = (await res.json()) as { elements?: OsmRawApiElement[] };
+    const rawElements = Array.isArray(json?.elements) ? json.elements : [];
+    const nodeCoordMap = new Map<number, [number, number]>();
+    const wayCenterMap = new Map<number, [number, number]>();
+
+    for (const el of rawElements) {
+      if (el.type === 'node' && typeof el.lat === 'number' && typeof el.lon === 'number') {
+        nodeCoordMap.set(el.id, [el.lat, el.lon]);
+      }
+    }
+
+    for (const el of rawElements) {
+      if (el.type === 'way' && Array.isArray(el.nodes) && el.nodes.length > 0) {
+        let sumLat = 0;
+        let sumLng = 0;
+        let cnt = 0;
+        for (const nid of el.nodes) {
+          const c = nodeCoordMap.get(nid);
+          if (c) {
+            sumLat += c[0];
+            sumLng += c[1];
+            cnt++;
+          }
+        }
+        if (cnt > 0) {
+          wayCenterMap.set(el.id, [sumLat / cnt, sumLng / cnt]);
+        }
+      }
+    }
+
+    const compactPois: OverpassElement[] = [];
+    for (const el of rawElements) {
+      const tags = el.tags;
+      if (!tags) continue;
+      if (tags.highway || tags.waterway || tags.natural || tags.power || tags.railway || tags.place || tags.boundary) {
+        continue;
+      }
+      const hasInterestingTag =
+        Boolean(tags.name || tags['name:en'] || tags.shop || tags.office || tags.amenity || tags.craft || tags.industrial || tags.crop || tags.produce) ||
+        tags.landuse === 'plant_nursery';
+      if (!hasInterestingTag) continue;
+
+      if (el.type === 'node') {
+        if (typeof el.lat === 'number' && typeof el.lon === 'number') {
+          compactPois.push({ type: 'node', id: el.id, lat: el.lat, lon: el.lon, tags });
+        }
+      } else if (el.type === 'way') {
+        const c = wayCenterMap.get(el.id);
+        if (c) {
+          compactPois.push({ type: 'way', id: el.id, center: { lat: c[0], lon: c[1] }, tags });
+        }
+      } else if (el.type === 'relation' && Array.isArray(el.members)) {
+        let sumLat = 0;
+        let sumLng = 0;
+        let cnt = 0;
+        for (const m of el.members) {
+          if (typeof m.ref !== 'number') continue;
+          const c = m.type === 'node' ? nodeCoordMap.get(m.ref) : m.type === 'way' ? wayCenterMap.get(m.ref) : undefined;
+          if (c) {
+            sumLat += c[0];
+            sumLng += c[1];
+            cnt++;
+          }
+        }
+        if (cnt > 0) {
+          compactPois.push({
+            type: 'relation',
+            id: el.id,
+            center: { lat: sumLat / cnt, lon: sumLng / cnt },
+            tags,
+          });
+        }
+      }
+    }
+
+    return { ok: true, status: 200, elements: compactPois };
+  } catch {
+    return { ok: false, status: 504, elements: [] };
+  }
+}
+
+async function fetchOsmMapApiElements(
+  lat: number,
+  lng: number,
+  radiusMeters: number
+): Promise<{ elements: OverpassElement[]; coveredFullRadius: boolean }> {
+  const effectiveTileRadius = Math.min(radiusMeters, 15000);
+  const fullCoveragePossible = radiusMeters <= 16000;
+  const tileKey = `${lat.toFixed(2)}:${lng.toFixed(2)}:${Math.round(effectiveTileRadius / 1000)}`;
+
+  const cached = osmTileCache.get(tileKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return {
+      elements: cached.value.elements,
+      coveredFullRadius: cached.value.coveredFullRadius && radiusMeters <= 16000,
+    };
+  }
+
+  let pending = osmTileInFlight.get(tileKey);
+  if (!pending) {
+    pending = (async () => {
+      const firstAttempt = await fetchOsmMapTileOnce(lat, lng, effectiveTileRadius);
+      if (firstAttempt.ok) {
+        return { elements: firstAttempt.elements, coveredFullRadius: fullCoveragePossible };
+      }
+      // Dense urban zones hit the 50,000-node OSM /map limit; step down to 5 km first, then 2.5 km
+      if (firstAttempt.status === 400 && effectiveTileRadius > 3000) {
+        const midRadius = effectiveTileRadius > 6000 ? 5000 : 2500;
+        const midTile = await fetchOsmMapTileOnce(lat, lng, midRadius);
+        if (midTile.ok) {
+          return { elements: midTile.elements, coveredFullRadius: radiusMeters <= midRadius };
+        }
+        if (midTile.status === 400 && midRadius > 2500) {
+          const denseCore = await fetchOsmMapTileOnce(lat, lng, 2500);
+          if (denseCore.ok) {
+            return { elements: denseCore.elements, coveredFullRadius: radiusMeters <= 2500 };
+          }
+        }
+      }
+      return { elements: [], coveredFullRadius: false };
+    })().finally(() => {
+      osmTileInFlight.delete(tileKey);
+    });
+    osmTileInFlight.set(tileKey, pending);
+  }
+
+  const out = await pending;
+  if (out.elements.length > 0) {
+    if (osmTileCache.size >= 25) {
+      const oldestKey = osmTileCache.keys().next().value;
+      if (oldestKey) osmTileCache.delete(oldestKey);
+    }
+    osmTileCache.set(tileKey, {
+      expiresAt: Date.now() + OVERPASS_CACHE_TTL_MS,
+      value: out,
+    });
+  }
+  return out;
 }
 
 async function searchOsmPlacesViaNominatim(opts: {
@@ -2602,23 +3733,39 @@ async function searchOsmPlacesViaNominatim(opts: {
   queryList: string[];
   lang: SupportedLang;
   compact?: boolean;
+  surroundingVillageNames?: string[];
+  enableQuadrants?: boolean;
 }): Promise<{
   ok: boolean;
   places: AgriPlaceOutput[];
 }> {
-  const { lat, lng, radiusMeters, category, queryList, compact = false } = opts;
+  const {
+    lat,
+    lng,
+    radiusMeters,
+    category,
+    queryList,
+    compact = false,
+    surroundingVillageNames = [],
+    enableQuadrants = false,
+  } = opts;
   const maxDistanceKm = radiusMeters / 1000;
   const dLat = radiusMeters / 111320;
   const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
   const dLng = radiusMeters / (111320 * cosLat);
-  const viewbox = `${(lng - dLng).toFixed(5)},${(lat + dLat).toFixed(5)},${(lng + dLng).toFixed(5)},${(lat - dLat).toFixed(5)}`;
+  const fullViewbox = `${(lng - dLng).toFixed(5)},${(lat + dLat).toFixed(5)},${(lng + dLng).toFixed(5)},${(lat - dLat).toFixed(5)}`;
 
-  const searchTerms = getNominatimSearchQueriesForCategory(category, queryList, compact);
+  const baseTerms = getNominatimSearchQueriesForCategory(category, queryList, compact);
+  const extraVillageTerms =
+    !compact && maxDistanceKm < 50 && surroundingVillageNames.length > 0 && baseTerms.length > 0 && !baseTerms[0].startsWith('[')
+      ? surroundingVillageNames.slice(0, 2).map((v) => `${baseTerms[0]} ${v}`)
+      : [];
+  const searchTerms = Array.from(new Set([...baseTerms, ...extraVillageTerms])).slice(0, compact ? 3 : 6);
   const results: AgriPlaceOutput[] = [];
-
   let anySuccess = false;
+  let primarySaturated = false;
 
-  for (const term of searchTerms) {
+  const queryNominatimBox = async (term: string, viewbox: string): Promise<number> => {
     try {
       await waitForNominatimSlot();
       const url = new URL('https://nominatim.openstreetmap.org/search');
@@ -2628,7 +3775,7 @@ async function searchOsmPlacesViaNominatim(opts: {
       url.searchParams.set('countrycodes', 'in');
       url.searchParams.set('bounded', '1');
       url.searchParams.set('viewbox', viewbox);
-      url.searchParams.set('limit', radiusMeters > 50000 ? '25' : '15');
+      url.searchParams.set('limit', '50');
       url.searchParams.set('q', term);
 
       const res = await fetch(url.toString(), {
@@ -2639,7 +3786,7 @@ async function searchOsmPlacesViaNominatim(opts: {
         signal: AbortSignal.timeout(7000),
       });
 
-      if (!res.ok) continue;
+      if (!res.ok) return 0;
       anySuccess = true;
 
       const items = (await res.json().catch(() => [])) as Array<{
@@ -2660,13 +3807,27 @@ async function searchOsmPlacesViaNominatim(opts: {
         const elLng = Number(item.lon);
         if (!Number.isFinite(elLat) || !Number.isFinite(elLng)) continue;
 
-        const name = (item.name || item.display_name?.split(',')[0] || '').trim();
-        if (!name) continue;
-
         const synthTags: Record<string, string> = { ...(item.extratags || {}) };
         if (item.category && item.type) {
           synthTags[item.category] = item.type;
         }
+        const addr = item.address || {};
+        const extra = item.extratags || {};
+        const village = cleanOsmLocTag(
+          addr.village ||
+            addr.hamlet ||
+            addr.suburb ||
+            addr.locality ||
+            addr.town ||
+            addr.city
+        );
+        const district = cleanOsmLocTag(
+          addr.state_district || addr.county || addr.district
+        );
+
+        const directName = (item.name || '').trim();
+        const name = directName || extractOsmElementName(synthTags, category, { village, district });
+        if (!name) continue;
 
         if (
           !isRelevantOsmPlace({
@@ -2689,19 +3850,6 @@ async function searchOsmPlacesViaNominatim(opts: {
             ? item.osm_type
             : 'node';
         const osmId = item.osm_id || Math.round(Math.abs(elLat * 1e6 + elLng * 1e6));
-        const addr = item.address || {};
-        const extra = item.extratags || {};
-        const village = cleanOsmLocTag(
-          addr.village ||
-            addr.hamlet ||
-            addr.suburb ||
-            addr.locality ||
-            addr.town ||
-            addr.city
-        );
-        const district = cleanOsmLocTag(
-          addr.state_district || addr.county || addr.district
-        );
         const state = cleanOsmLocTag(addr.state);
         const phone =
           (extra['contact:phone'] || extra.phone || extra['contact:mobile'] || extra.mobile || '')
@@ -2719,7 +3867,7 @@ async function searchOsmPlacesViaNominatim(opts: {
           latitude: elLat,
           longitude: elLng,
           distanceKm: Number(distKm.toFixed(1)),
-          primaryType: inferPrimaryTypeFromNominatim(
+          primaryType: inferPrimaryTypeFromOsmPair(
             name,
             item.category || '',
             item.type || '',
@@ -2730,8 +3878,31 @@ async function searchOsmPlacesViaNominatim(opts: {
           directionsUri: `https://maps.openrouteservice.org/directions?n1=${elLat.toFixed(5)}&n2=${elLng.toFixed(5)}&n3=14&a=${lat.toFixed(5)},${lng.toFixed(5)},${elLat.toFixed(5)},${elLng.toFixed(5)}&b=0&c=0&k1=en-US&k2=km`,
         });
       }
+      return items.length;
     } catch {
-      // Continue remaining search terms
+      return 0;
+    }
+  };
+
+  for (let i = 0; i < searchTerms.length; i++) {
+    const rawCount = await queryNominatimBox(searchTerms[i], fullViewbox);
+    if (i === 0 && rawCount >= 40) {
+      primarySaturated = true;
+    }
+  }
+
+  // Only sweep 4 quadrant sub-viewboxes when a 50-200 km full-box query saturated Nominatim's limit=50 cap
+  if (radiusMeters >= 50000 && enableQuadrants && primarySaturated && baseTerms[0]) {
+    const padLat = dLat * 0.05;
+    const padLng = dLng * 0.05;
+    const quadBoxes = [
+      `${(lng - dLng).toFixed(5)},${(lat + dLat).toFixed(5)},${(lng + padLng).toFixed(5)},${(lat - padLat).toFixed(5)}`,
+      `${(lng - padLng).toFixed(5)},${(lat + dLat).toFixed(5)},${(lng + dLng).toFixed(5)},${(lat - padLat).toFixed(5)}`,
+      `${(lng - dLng).toFixed(5)},${(lat + padLat).toFixed(5)},${(lng + padLng).toFixed(5)},${(lat - dLat).toFixed(5)}`,
+      `${(lng - padLng).toFixed(5)},${(lat + padLat).toFixed(5)},${(lng + dLng).toFixed(5)},${(lat - dLat).toFixed(5)}`,
+    ];
+    for (const qb of quadBoxes) {
+      await queryNominatimBox(baseTerms[0], qb);
     }
   }
 
@@ -2766,6 +3937,9 @@ async function fetchSupabaseVerifiedAgriPlaces(opts: {
 
     const results: AgriPlaceOutput[] = [];
     const lowerTerms = opts.queryList.map((q) => q.toLowerCase()).filter(Boolean);
+    const isBroadQuery = lowerTerms.some((t) =>
+      /^(all|agriculture|agricultural|agri|farm|services|other)$/i.test(t) || BROAD_AGRI_SEARCH_RE.test(t)
+    );
 
     for (const row of rows) {
       const rLat = Number(row.latitude);
@@ -2775,7 +3949,7 @@ async function fetchSupabaseVerifiedAgriPlaces(opts: {
       if (opts.category && row.category.toLowerCase() !== opts.category) {
         continue;
       }
-      if (!opts.category && lowerTerms.length > 0) {
+      if (!opts.category && !isBroadQuery && lowerTerms.length > 0) {
         const hay = `${row.name} ${row.address} ${row.village || ''} ${row.district || ''} ${row.category}`.toLowerCase();
         if (!lowerTerms.some((t) => hay.includes(t))) {
           continue;
@@ -2815,11 +3989,30 @@ async function fetchSupabaseVerifiedAgriPlaces(opts: {
   }
 }
 
-// Overpass API + Nominatim + Supabase search for nearby agricultural services (5-200 km)
+function normalizePlaceNameKey(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/\b(ltd|limited|pvt|private|inc|the|and)\b/g, '')
+    .replace(/[^a-z0-9\u0900-\u0cff]/g, '')
+    .trim();
+}
+
+function scorePlaceRichness(p: AgriPlaceOutput): number {
+  let score = p.source === 'supabase' ? 100 : 0;
+  if (p.id.startsWith('way-') || p.id.startsWith('relation-')) score += 10;
+  if (p.phone) score += 8;
+  if (p.village) score += 4;
+  if (p.district) score += 4;
+  if (p.address && !p.address.startsWith('Map Coordinates')) score += 6;
+  return score;
+}
+
+// Overpass API + Official OSM 0.6 Tile + Photon + Nominatim [tag=value] + Supabase search for nearby agricultural services
 app.post('/api/maps/places', async (req, res) => {
   try {
-    const { categoryId, textQuery, textQueries, lat, lng, radiusMeters, languageCode } =
+    const { categoryId, textQuery, textQueries, lat, lng, radiusMeters, languageCode, bypassCache } =
       req.body ?? {};
+    const skipCache = bypassCache === true;
     const lang = normalizeLang(languageCode);
     const queryList: string[] = Array.isArray(textQueries)
       ? textQueries
@@ -2834,8 +4027,8 @@ app.post('/api/maps/places', async (req, res) => {
       return res.status(400).json({ error: 'Search query (textQuery) is required.' });
     }
 
-    const parsedLat = Number(lat);
-    const parsedLng = Number(lng);
+    const parsedLat = lat === null || lat === undefined || lat === '' ? NaN : Number(lat);
+    const parsedLng = lng === null || lng === undefined || lng === '' ? NaN : Number(lng);
     if (!Number.isFinite(parsedLat) || !Number.isFinite(parsedLng)) {
       return res.status(400).json({ error: 'Valid latitude and longitude coordinates are required.' });
     }
@@ -2861,7 +4054,9 @@ app.post('/api/maps/places', async (req, res) => {
       }
     }
 
-    const cacheKey = `${parsedLat.toFixed(3)}:${parsedLng.toFixed(3)}:${Math.round(clampedRadius)}:${category || effectiveQueryList.join('|').toLowerCase()}`;
+    const categoryKey = category || effectiveQueryList.join('|').toLowerCase();
+    const coordKey = `${parsedLat.toFixed(3)}:${parsedLng.toFixed(3)}`;
+    const cacheKey = `${coordKey}:${Math.round(clampedRadius)}:${categoryKey}`;
 
     const buildPlacesPayload = async (
       places: AgriPlaceOutput[],
@@ -2912,24 +4107,70 @@ app.post('/api/maps/places', async (req, res) => {
       };
     };
 
-    const cached = overpassCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      return res.json(
-        await buildPlacesPayload(cached.value.places, cached.value.partialWarning, true)
-      );
+    if (!skipCache) {
+      const nowMs = Date.now();
+      const cached = overpassCache.get(cacheKey);
+      if (cached && cached.expiresAt > nowMs && cached.value.places.length > 0) {
+        return res.json(
+          await buildPlacesPayload(cached.value.places, cached.value.partialWarning, true)
+        );
+      }
+
+      // Superset-radius cache reuse: reuse larger complete search at same coordinates & category by filtering radius
+      let bestSuperset: OverpassCachedSearch | null = null;
+      for (const entry of overpassCache.values()) {
+        if (entry.expiresAt <= nowMs) continue;
+        const val = entry.value;
+        if (val.partialWarning || val.places.length === 0) continue;
+        if (
+          val.categoryKey === categoryKey &&
+          `${val.lat.toFixed(3)}:${val.lng.toFixed(3)}` === coordKey &&
+          val.radiusMeters >= clampedRadius &&
+          (!bestSuperset || val.radiusMeters < bestSuperset.radiusMeters)
+        ) {
+          bestSuperset = val;
+        }
+      }
+      if (bestSuperset) {
+        const subsetPlaces: AgriPlaceOutput[] = [];
+        for (const p of bestSuperset.places) {
+          const distKm = haversineDistanceKm(parsedLat, parsedLng, p.latitude, p.longitude);
+          if (!Number.isFinite(distKm) || distKm > maxDistanceKm) continue;
+          subsetPlaces.push({
+            ...p,
+            distanceKm: Number(distKm.toFixed(1)),
+            directionsUri: `https://maps.openrouteservice.org/directions?n1=${p.latitude.toFixed(5)}&n2=${p.longitude.toFixed(5)}&n3=14&a=${parsedLat.toFixed(5)},${parsedLng.toFixed(5)},${p.latitude.toFixed(5)},${p.longitude.toFixed(5)}&b=0&c=0&k1=en-US&k2=km`,
+          });
+        }
+
+        return res.json(await buildPlacesPayload(subsetPlaces, undefined, true));
+      }
     }
 
     const executeSearch = async () => {
-      const overpassQl = buildOverpassQuery({
+      const overpassTier1Ql = buildOverpassQuery({
         lat: parsedLat,
         lng: parsedLng,
         radiusMeters: clampedRadius,
         category,
         queryList: effectiveQueryList,
+        lean: false,
       });
 
-      const [overpassRes, supabasePlaces] = await Promise.all([
-        queryOverpassWithFallback(overpassQl, clampedRadius >= 100000 ? 21000 : clampedRadius > 50000 ? 18000 : 16000),
+      const [tier1Res, osmMapRes, photonCenterRes, supabasePlaces] = await Promise.all([
+        queryOverpassWithFallback(
+          overpassTier1Ql,
+          clampedRadius >= 100000 ? 14000 : clampedRadius > 50000 ? 12000 : 10000,
+          2
+        ),
+        fetchOsmMapApiElements(parsedLat, parsedLng, clampedRadius),
+        searchOsmPlacesViaPhotonCenterAndKeywords({
+          lat: parsedLat,
+          lng: parsedLng,
+          radiusMeters: clampedRadius,
+          category,
+          queryList: effectiveQueryList,
+        }),
         fetchSupabaseVerifiedAgriPlaces({
           lat: parsedLat,
           lng: parsedLng,
@@ -2939,26 +4180,80 @@ app.post('/api/maps/places', async (req, res) => {
         }),
       ]);
 
+      // Run Tier-2 lean exact-tag Overpass whenever Tier-1 failed across attempts and OSM 0.6 didn't cover the full radius
+      const shouldRunTier2 = !tier1Res.ok && !osmMapRes.coveredFullRadius;
+      const tier2Promise = shouldRunTier2
+        ? queryOverpassWithFallback(
+            buildOverpassQuery({
+              lat: parsedLat,
+              lng: parsedLng,
+              radiusMeters: clampedRadius,
+              category,
+              queryList: effectiveQueryList,
+              lean: true,
+            }),
+            9500,
+            2
+          )
+        : Promise.resolve(tier1Res);
+
+      const surroundingPhotonPromise = photonCenterRes.ok
+        ? searchOsmPlacesViaPhotonSurrounding({
+            lat: parsedLat,
+            lng: parsedLng,
+            radiusMeters: clampedRadius,
+            category,
+            queryList: effectiveQueryList,
+            surroundingNodes: photonCenterRes.surroundingNodes,
+          })
+        : Promise.resolve({ ok: false, places: [] as AgriPlaceOutput[] });
+
+      const [overpassRes, photonSurroundingRes] = await Promise.all([
+        tier2Promise,
+        surroundingPhotonPromise,
+      ]);
+
       const placesList: AgriPlaceOutput[] = [];
       const rawDistMap = new Map<string, number>();
 
       const pushIfUnique = (candidate: AgriPlaceOutput, exactDistKm: number) => {
         if (!Number.isFinite(exactDistKm) || exactDistKm > maxDistanceKm) return;
-        const normName = candidate.name.toLowerCase().replace(/\s+/g, ' ').trim();
-        const duplicate = placesList.some(
-          (existing) =>
-            existing.id === candidate.id ||
-            (existing.name.toLowerCase().replace(/\s+/g, ' ').trim() === normName &&
-              haversineDistanceKm(
-                existing.latitude,
-                existing.longitude,
-                candidate.latitude,
-                candidate.longitude
-              ) < 0.35)
-        );
-        if (!duplicate) {
+        const candKey = normalizePlaceNameKey(candidate.name);
+        const dupIdx = placesList.findIndex((existing) => {
+          if (existing.id === candidate.id) return true;
+          const distBetween = haversineDistanceKm(
+            existing.latitude,
+            existing.longitude,
+            candidate.latitude,
+            candidate.longitude
+          );
+          const existKey = normalizePlaceNameKey(existing.name);
+          if (candKey && existKey && candKey === existKey && distBetween < 0.6) {
+            return true;
+          }
+          if (
+            distBetween < 0.15 &&
+            candKey &&
+            existKey &&
+            candKey.length >= 4 &&
+            existKey.length >= 4 &&
+            (candKey.includes(existKey) || existKey.includes(candKey))
+          ) {
+            return true;
+          }
+          return false;
+        });
+
+        if (dupIdx === -1) {
           rawDistMap.set(candidate.id, exactDistKm);
           placesList.push(candidate);
+        } else {
+          const existing = placesList[dupIdx];
+          if (scorePlaceRichness(candidate) > scorePlaceRichness(existing)) {
+            rawDistMap.delete(existing.id);
+            rawDistMap.set(candidate.id, exactDistKm);
+            placesList[dupIdx] = candidate;
+          }
         }
       };
 
@@ -2967,55 +4262,65 @@ app.post('/api/maps/places', async (req, res) => {
         pushIfUnique(sp, spDist);
       }
 
-      for (const el of overpassRes.elements) {
-        const elLat = typeof el.lat === 'number' ? el.lat : el.center?.lat;
-        const elLng = typeof el.lon === 'number' ? el.lon : el.center?.lon;
-        if (typeof elLat !== 'number' || typeof elLng !== 'number') continue;
+      const ingestRawOsmElements = (elements: OverpassElement[]) => {
+        for (const el of elements) {
+          const elLat = typeof el.lat === 'number' ? el.lat : el.center?.lat;
+          const elLng = typeof el.lon === 'number' ? el.lon : el.center?.lon;
+          if (typeof elLat !== 'number' || typeof elLng !== 'number') continue;
 
-        const tags = el.tags || {};
-        const name = (tags['name:en'] || tags.name || tags.brand || tags.operator || '').trim();
-        if (!name) continue;
-        if (
-          !isRelevantOsmPlace({
-            name,
-            tags,
-            category,
-            queryList: effectiveQueryList,
-          })
-        ) {
-          continue;
+          const tags = el.tags || {};
+          const meta = extractOsmMeta(tags);
+          const name = extractOsmElementName(tags, category, meta);
+          if (!name) continue;
+          if (
+            !isRelevantOsmPlace({
+              name,
+              tags,
+              category,
+              queryList: effectiveQueryList,
+            })
+          ) {
+            continue;
+          }
+
+          const distKm = haversineDistanceKm(parsedLat, parsedLng, elLat, elLng);
+          if (distKm > maxDistanceKm) continue;
+
+          pushIfUnique(
+            {
+              id: `${el.type}-${el.id}`,
+              name,
+              address: formatOsmAddress(tags, elLat, elLng),
+              village: meta.village,
+              district: meta.district,
+              state: meta.state,
+              phone: meta.phone,
+              source: 'osm',
+              latitude: elLat,
+              longitude: elLng,
+              distanceKm: Number(distKm.toFixed(1)),
+              primaryType: formatOsmPrimaryType(tags, category),
+              businessStatus: 'OPERATIONAL',
+              osmUri: `https://www.openstreetmap.org/${el.type}/${el.id}`,
+              directionsUri: `https://maps.openrouteservice.org/directions?n1=${elLat.toFixed(5)}&n2=${elLng.toFixed(5)}&n3=14&a=${parsedLat.toFixed(5)},${parsedLng.toFixed(5)},${elLat.toFixed(5)},${elLng.toFixed(5)}&b=0&c=0&k1=en-US&k2=km`,
+            },
+            distKm
+          );
         }
+      };
 
-        const distKm = haversineDistanceKm(parsedLat, parsedLng, elLat, elLng);
-        if (distKm > maxDistanceKm) continue;
+      ingestRawOsmElements(overpassRes.elements);
+      ingestRawOsmElements(osmMapRes.elements);
 
-        const meta = extractOsmMeta(tags);
-
-        pushIfUnique(
-          {
-            id: `${el.type}-${el.id}`,
-            name,
-            address: formatOsmAddress(tags, elLat, elLng),
-            village: meta.village,
-            district: meta.district,
-            state: meta.state,
-            phone: meta.phone,
-            source: 'osm',
-            latitude: elLat,
-            longitude: elLng,
-            distanceKm: Number(distKm.toFixed(1)),
-            primaryType: formatOsmPrimaryType(tags, category),
-            businessStatus: 'OPERATIONAL',
-            osmUri: `https://www.openstreetmap.org/${el.type}/${el.id}`,
-            directionsUri: `https://maps.openrouteservice.org/directions?n1=${elLat.toFixed(5)}&n2=${elLng.toFixed(5)}&n3=14&a=${parsedLat.toFixed(5)},${parsedLng.toFixed(5)},${elLat.toFixed(5)},${elLng.toFixed(5)}&b=0&c=0&k1=en-US&k2=km`,
-          },
-          distKm
-        );
+      for (const pp of [...photonCenterRes.places, ...photonSurroundingRes.places]) {
+        const distKm = haversineDistanceKm(parsedLat, parsedLng, pp.latitude, pp.longitude);
+        pushIfUnique(pp, distKm);
       }
 
-      // Wire up Nominatim bounded OSM fallback/supplement whenever Overpass failed, returned few places, or custom search
-      let nominatimOk = false;
-      if (!overpassRes.ok || placesList.length < 6 || category === null) {
+      const hasCompleteSpatialSource = overpassRes.ok || osmMapRes.coveredFullRadius;
+
+      // Run Nominatim [tag=value] + keyword + quadrant supplement when Overpass didn't finish cleanly, at large 50-200 km radii, or when fewer than 35 results found
+      if (!hasCompleteSpatialSource || placesList.length < 35 || clampedRadius >= 50000 || category === null) {
         const nomRes = await searchOsmPlacesViaNominatim({
           lat: parsedLat,
           lng: parsedLng,
@@ -3023,38 +4328,52 @@ app.post('/api/maps/places', async (req, res) => {
           category,
           queryList: effectiveQueryList,
           lang,
-          compact: overpassRes.ok,
+          compact: hasCompleteSpatialSource && placesList.length >= 12,
+          surroundingVillageNames: photonCenterRes.surroundingNodes.map((n) => n.name),
+          enableQuadrants: !hasCompleteSpatialSource || placesList.length < 35,
         });
-        nominatimOk = nomRes.ok;
         for (const np of nomRes.places) {
           const distKm = haversineDistanceKm(parsedLat, parsedLng, np.latitude, np.longitude);
           pushIfUnique(np, distKm);
         }
       }
 
-      if (!overpassRes.ok && !nominatimOk && placesList.length === 0) {
+      // Never falsely report 0 results with HTTP 200 if full spatial scan failed and fallbacks found nothing
+      if (!hasCompleteSpatialSource && placesList.length === 0) {
         return {
           ok: false as const,
           status: overpassRes.status || 504,
           error:
             overpassRes.error ||
-            'Unable to reach OpenStreetMap Overpass services right now. Please retry.',
+            'OpenStreetMap search services were temporarily busy. Please click Retry.',
         };
       }
 
       const normalized = placesList
         .sort((a, b) => (rawDistMap.get(a.id) ?? a.distanceKm) - (rawDistMap.get(b.id) ?? b.distanceKm))
-        .slice(0, 250);
+        .slice(0, 2000);
 
       const partialWarning =
-        !overpassRes.ok && normalized.length > 0
-          ? 'OpenStreetMap Overpass was busy; showing partial verified results. Click Retry for full coverage.'
+        !hasCompleteSpatialSource && normalized.length > 0
+          ? 'OpenStreetMap Overpass was busy; showing fallback verified results. Click Retry for full coverage.'
           : undefined;
 
-      if (overpassRes.ok) {
+      // Cache only when complete spatial coverage succeeded so retries after Overpass busyness re-query fresh OSM data
+      if (hasCompleteSpatialSource && normalized.length > 0) {
+        if (overpassCache.size >= 150) {
+          const oldestKey = overpassCache.keys().next().value;
+          if (oldestKey) overpassCache.delete(oldestKey);
+        }
         overpassCache.set(cacheKey, {
           expiresAt: Date.now() + OVERPASS_CACHE_TTL_MS,
-          value: { places: normalized, partialWarning },
+          value: {
+            places: normalized,
+            partialWarning,
+            lat: parsedLat,
+            lng: parsedLng,
+            radiusMeters: clampedRadius,
+            categoryKey,
+          },
         });
       }
 
