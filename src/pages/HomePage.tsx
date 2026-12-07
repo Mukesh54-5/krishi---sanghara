@@ -64,9 +64,9 @@ export const HomePage: React.FC = () => {
       <HeroSlider />
 
       {/* 1. Welcome to the Platform */}
-      <section className="bg-white py-8 sm:py-10 border-b border-[#E5E7EB]">
+      <section className="bg-white py-10 sm:py-12 border-b border-[#E5E7EB]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-stretch">
             <div className="lg:col-span-7 min-w-0 flex flex-col justify-center">
               <h2 className="text-2xl sm:text-3xl font-extrabold text-[#17613A] leading-tight text-balance">
                 {t('home.welcomeHeading')}
@@ -93,13 +93,13 @@ export const HomePage: React.FC = () => {
               </div>
             </div>
 
-            <div className="lg:col-span-5 min-w-0">
-              <div className="h-full min-h-[280px] rounded-xl p-2 border border-[#E5E7EB] bg-[#F5F8F5]">
+            <div className="lg:col-span-5 min-w-0 flex">
+              <div className="w-full h-full min-h-[260px] sm:min-h-[300px] rounded-xl p-2.5 border border-[#E5E7EB] bg-[#F5F8F5] flex items-stretch overflow-hidden">
                 <img
-                  src="/src/assets/images/welcome_farmer_portal_1794853262979.jpg"
+                  src="/assets/aistudio/image_0de85ac3.png"
                   alt={t('home.welcomeImageAlt')}
                   referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover rounded-lg"
+                  className="block w-full h-full object-cover object-center rounded-lg"
                 />
               </div>
             </div>

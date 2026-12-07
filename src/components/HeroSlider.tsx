@@ -18,8 +18,8 @@ interface SlideItem {
 const SLIDES: SlideItem[] = [
   {
     id: 0,
-    image: '/src/assets/images/hero_indian_farmers_field_1794853261391.jpg',
-    imageAltKey: 'hero.slide1Alt',
+    image: '/assets/aistudio/image_73bf12da.png',
+    imageAltKey: 'hero.slide4Alt',
     titleKey: 'hero.slide1Title',
     descKey: 'hero.slide1Desc',
     primaryLabelKey: 'hero.exploreSchemes',
@@ -40,7 +40,7 @@ const SLIDES: SlideItem[] = [
   },
   {
     id: 2,
-    image: '/src/assets/images/hero_drip_irrigation_crops_1794853262136.jpg',
+    image: '/assets/aistudio/image_ed0a2b63.png',
     imageAltKey: 'hero.slide3Alt',
     titleKey: 'hero.slide3Title',
     descKey: 'hero.slide3Desc',
@@ -51,8 +51,8 @@ const SLIDES: SlideItem[] = [
   },
   {
     id: 3,
-    image: '/assets/aistudio/image_73bf12da.png',
-    imageAltKey: 'hero.slide4Alt',
+    image: '/assets/aistudio/image_e5f765a4.png',
+    imageAltKey: 'hero.slide1Alt',
     titleKey: 'hero.slide4Title',
     descKey: 'hero.slide4Desc',
     primaryLabelKey: 'nav.eligibilityChecker',

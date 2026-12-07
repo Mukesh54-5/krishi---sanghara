@@ -104,9 +104,9 @@
   },
   "home": {
     "welcomeHeading": "Welcome to KRISHI SANGRAH",
-    "welcomeBody1": "An independent student informational platform built to help farmers easily discover verified Central Government agricultural schemes without navigating fragmented portals.",
+    "welcomeBody1": "An independent informational platform built to help farmers easily discover verified Central Government agricultural schemes without navigating fragmented portals.",
     "welcomeBody2": "Check preliminary eligibility using your farm profile, view required documents and step-by-step application guidance, learn sustainable crop and soil practices, and ask questions in 20 Indian languages.",
-    "welcomeImageAlt": "Indian farmer examining thriving green crops in sunlit field",
+    "welcomeImageAlt": "Lush green agricultural crop field under golden sunrise sky",
     "searchHeading": "Search Government Schemes",
     "searchSubheading": "Search verified Central Government agricultural support programmes by name, category, or benefit.",
     "searchPlaceholder": "Search schemes (e.g., PM-KISAN, Crop Insurance, Solar Pump, Credit)...",
