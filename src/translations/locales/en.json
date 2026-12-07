@@ -169,8 +169,8 @@
     "subtitle": "Have a suggestion to improve scheme listings or agriculture guides? Send us a message using the form below.",
     "formTitle": "Send a Message",
     "nameLabel": "Your Name *",
-    "emailLabel": "Email Address *",
-    "phoneLabel": "Phone Number (Optional)",
+    "emailLabel": "Email Address",
+    "phoneLabel": "Phone Number",
     "subjectLabel": "Subject *",
     "subjectPlaceholder": "e.g., Question about PM-KISAN",
     "messageLabel": "Message *",
@@ -178,6 +178,7 @@
     "submitBtn": "Send Message",
     "sendingBtn": "Sending...",
     "errorFallback": "Unable to send message.",
+    "contactMethodRequired": "Please enter either your email address or phone number so we can contact you regarding your feedback.",
     "successDefault": "Message Sent Successfully! Thank you for contacting us. We appreciate your feedback."
   },
   "auth": {

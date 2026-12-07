@@ -25,11 +25,34 @@ export const ContactPage: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSubmitting(true);
     setSuccessToast(null);
     setErrorMsg(null);
+
+    const trimmedName = name.trim();
+    const trimmedEmail = email.trim();
+    const trimmedPhone = phone.trim();
+    const trimmedSubject = subject.trim();
+    const trimmedMessage = message.trim();
+
+    if (!trimmedEmail && !trimmedPhone) {
+      setErrorMsg(
+        t(
+          'contactPage.contactMethodRequired',
+          'Please enter either your email address or phone number so we can contact you regarding your feedback.'
+        )
+      );
+      return;
+    }
+
+    setSubmitting(true);
     try {
-      await sendContactMessage({ name, email, phone, subject, message });
+      await sendContactMessage({
+        name: trimmedName,
+        email: trimmedEmail,
+        phone: trimmedPhone,
+        subject: trimmedSubject,
+        message: trimmedMessage,
+      });
       setSuccessToast({
         id: Date.now(),
         message: t('contactPage.successDefault'),
@@ -109,9 +132,11 @@ export const ContactPage: React.FC = () => {
             </label>
             <input
               type="email"
-              required
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                if (errorMsg) setErrorMsg(null);
+              }}
               className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded"
             />
           </div>
@@ -125,7 +150,10 @@ export const ContactPage: React.FC = () => {
             <input
               type="tel"
               value={phone}
-              onChange={(e) => setPhone(e.target.value)}
+              onChange={(e) => {
+                setPhone(e.target.value);
+                if (errorMsg) setErrorMsg(null);
+              }}
               className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded"
             />
           </div>

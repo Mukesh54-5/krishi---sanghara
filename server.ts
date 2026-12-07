@@ -5926,17 +5926,31 @@ app.post('/api/contact', async (req, res) => {
   try {
     await ensureSeeded();
     const { name, email, phone, subject, message } = req.body ?? {};
-    if (!name || !email || !subject || !message) {
-      return res.status(400).json({ error: 'Name, email, subject, and message are required.' });
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    const cleanEmail = typeof email === 'string' ? email.trim() : '';
+    const cleanPhone = typeof phone === 'string' ? phone.trim() : '';
+    const cleanSubject = typeof subject === 'string' ? subject.trim() : '';
+    const cleanMessage = typeof message === 'string' ? message.trim() : '';
+
+    if (!cleanEmail && !cleanPhone) {
+      return res.status(400).json({
+        error: 'Please enter either your email address or phone number so we can contact you regarding your feedback.',
+      });
+    }
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+    if (!cleanName || !cleanSubject || !cleanMessage) {
+      return res.status(400).json({ error: 'Name, subject, and message are required.' });
     }
     const [saved] = await db
       .insert(contactMessages)
       .values({
-        name: String(name).trim(),
-        email: String(email).trim(),
-        phone: phone ? String(phone).trim() : null,
-        subject: String(subject).trim(),
-        message: String(message).trim(),
+        name: cleanName,
+        email: cleanEmail,
+        phone: cleanPhone || null,
+        subject: cleanSubject,
+        message: cleanMessage,
       })
       .returning();
     res.status(201).json({
