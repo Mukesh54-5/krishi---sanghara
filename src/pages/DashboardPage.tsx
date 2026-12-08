@@ -328,9 +328,13 @@ export const DashboardPage: React.FC = () => {
               {/* Real-Time Local Weather & Daily Planning Widget */}
               <WeatherWidget
                 defaultLocation={
-                  [profile?.village, profile?.district, profile?.state, 'India']
-                    .filter((part): part is string => Boolean(part && part.trim()))
-                    .join(', ') || 'Bengaluru, Karnataka, India'
+                  [profile?.village, profile?.district, profile?.state].some(
+                    (part) => Boolean(part && part.trim())
+                  )
+                    ? [profile?.village, profile?.district, profile?.state, 'India']
+                        .filter((part): part is string => Boolean(part && part.trim()))
+                        .join(', ')
+                    : 'Haliyal, Karnataka, India'
                 }
               />
 

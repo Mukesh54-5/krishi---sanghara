@@ -138,6 +138,17 @@ CREATE TABLE IF NOT EXISTS public.user_notification_states (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS public.push_subscriptions (
+  id SERIAL PRIMARY KEY,
+  endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  user_id INTEGER REFERENCES public.users(id) ON DELETE SET NULL,
+  user_agent TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- Enable Row Level Security across all tables
 ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.farmer_profiles ENABLE ROW LEVEL SECURITY;
@@ -150,6 +161,7 @@ ALTER TABLE public.recently_viewed_schemes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.verified_agri_services ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.scheme_notifications ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_notification_states ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.push_subscriptions ENABLE ROW LEVEL SECURITY;
 
 -- Public read access for informational datasets
 DROP POLICY IF EXISTS schemes_public_read ON public.schemes;
@@ -276,6 +288,23 @@ CREATE POLICY user_notification_states_all_own
     EXISTS (
       SELECT 1 FROM public.users u
       WHERE u.id = user_notification_states.user_id AND u.uid = auth.uid()::text
+    )
+  );
+
+DROP POLICY IF EXISTS push_subscriptions_all_own ON public.push_subscriptions;
+CREATE POLICY push_subscriptions_all_own
+  ON public.push_subscriptions FOR ALL
+  TO authenticated
+  USING (
+    EXISTS (
+      SELECT 1 FROM public.users u
+      WHERE u.id = push_subscriptions.user_id AND u.uid = auth.uid()::text
+    )
+  )
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM public.users u
+      WHERE u.id = push_subscriptions.user_id AND u.uid = auth.uid()::text
     )
   );
 

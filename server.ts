@@ -26,11 +26,15 @@ import { ensureFarmerProfile, syncSupabaseAuthUser } from './src/db/users.ts';
 import {
   clearAllNotificationsForUser,
   dismissNotificationForUser,
+  getPublicVapidKey,
   listNotificationsForUser,
   markAllNotificationsRead,
   markNotificationRead,
   recordSchemeNotification,
   registerNotificationSseClient,
+  removePushSubscription,
+  savePushSubscription,
+  validatePushSubscriptionInput,
 } from './src/db/notifications.ts';
 import {
   findSupabaseAuthUserByEmail,
@@ -1370,6 +1374,52 @@ app.get('/api/notifications/stream', async (req, res) => {
     clearInterval(heartbeat);
     unregister();
   });
+});
+
+app.get('/api/notifications/vapid-public-key', (_req, res) => {
+  const publicKey = getPublicVapidKey();
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    configured: Boolean(publicKey),
+    publicKey: publicKey || null,
+  });
+});
+
+app.post('/api/notifications/push/subscribe', optionalAuth, async (req: AuthRequest, res) => {
+  try {
+    await ensureSeeded();
+    const rawSubscription = req.body?.subscription ?? req.body;
+    const validSub = validatePushSubscriptionInput(rawSubscription);
+    if (!validSub) {
+      return res.status(400).json({ error: 'Invalid Web Push subscription payload.' });
+    }
+    const userAgent =
+      typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null;
+    await savePushSubscription({
+      subscription: validSub,
+      userId: req.dbUser?.id ?? null,
+      userAgent,
+    });
+    res.json({ ok: true, subscribed: true });
+  } catch (error) {
+    console.error('Push subscribe error:', error);
+    res.status(500).json({ error: 'Failed to save push notification subscription.' });
+  }
+});
+
+app.post('/api/notifications/push/unsubscribe', optionalAuth, async (req: AuthRequest, res) => {
+  try {
+    await ensureSeeded();
+    const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : '';
+    if (!endpoint || endpoint.length > 2000) {
+      return res.status(400).json({ error: 'Invalid push endpoint.' });
+    }
+    await removePushSubscription(endpoint);
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Push unsubscribe error:', error);
+    res.status(500).json({ error: 'Failed to remove push notification subscription.' });
+  }
 });
 
 app.get('/api/notifications', optionalAuth, async (req: AuthRequest, res) => {
@@ -4638,14 +4688,31 @@ function formatNominatimDisplayName(
     'county',
     'state',
   ].includes(addrType);
-  const settlementName = addr.village || addr.town || addr.city || addr.hamlet || '';
+  const settlementName =
+    addr.village ||
+    addr.town ||
+    addr.city ||
+    addr.hamlet ||
+    addr.municipality ||
+    '';
   const locality = isSettlement
-    ? item.name || settlementName || addr.suburb || addr.county || ''
-    : settlementName || item.name || addr.suburb || addr.locality || addr.county || '';
-  const district = addr.state_district || addr.county || '';
+    ? item.name || settlementName || addr.suburb || addr.locality || addr.county || ''
+    : settlementName || addr.suburb || addr.locality || item.name || addr.county || '';
+  const taluk = addr.county || addr.subdistrict || '';
+  const district = addr.state_district || addr.district || addr.county || '';
   const state = addr.state || '';
   const country = addr.country || 'India';
-  const parts = [locality, district !== locality ? district : '', state, country]
+  const parts = [
+    locality,
+    taluk &&
+    taluk.toLowerCase() !== locality.toLowerCase() &&
+    taluk.toLowerCase() !== district.toLowerCase()
+      ? taluk
+      : '',
+    district && district.toLowerCase() !== locality.toLowerCase() ? district : '',
+    state,
+    country,
+  ]
     .map((p) => p.trim())
     .filter(Boolean);
 
@@ -4841,42 +4908,46 @@ async function queryNominatimRaw(
   queryStr: string,
   viewbox?: string
 ): Promise<{ ok: boolean; status: number; results: NominatimSearchResultItem[] }> {
-  await waitForNominatimSlot();
-  const url = new URL('https://nominatim.openstreetmap.org/search');
-  url.searchParams.set('format', 'jsonv2');
-  url.searchParams.set('addressdetails', '1');
-  url.searchParams.set('countrycodes', 'in');
-  url.searchParams.set('limit', '10');
-  if (viewbox) {
-    url.searchParams.set('viewbox', viewbox);
-    url.searchParams.set('bounded', '1');
-  }
-  if (/^\d{6}$/.test(queryStr)) {
-    url.searchParams.set('postalcode', queryStr);
-  } else {
-    url.searchParams.set('q', queryStr);
-  }
+  try {
+    await waitForNominatimSlot();
+    const url = new URL('https://nominatim.openstreetmap.org/search');
+    url.searchParams.set('format', 'jsonv2');
+    url.searchParams.set('addressdetails', '1');
+    url.searchParams.set('countrycodes', 'in');
+    url.searchParams.set('limit', '10');
+    if (viewbox) {
+      url.searchParams.set('viewbox', viewbox);
+      url.searchParams.set('bounded', '1');
+    }
+    if (/^\d{6}$/.test(queryStr)) {
+      url.searchParams.set('postalcode', queryStr);
+    } else {
+      url.searchParams.set('q', queryStr);
+    }
 
-  const geoRes = await fetch(url.toString(), {
-    headers: {
-      'User-Agent': OSM_USER_AGENT,
-      'Accept-Language': 'en',
-    },
-    signal: AbortSignal.timeout(8000),
-  });
+    const geoRes = await fetch(url.toString(), {
+      headers: {
+        'User-Agent': OSM_USER_AGENT,
+        'Accept-Language': 'en',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
 
-  if (geoRes.status === 429) {
-    return { ok: false, status: 429, results: [] };
+    if (geoRes.status === 429) {
+      return { ok: false, status: 429, results: [] };
+    }
+    if (!geoRes.ok) {
+      return {
+        ok: false,
+        status: geoRes.status >= 400 && geoRes.status < 500 ? geoRes.status : 502,
+        results: [],
+      };
+    }
+    const results = (await geoRes.json().catch(() => [])) as NominatimSearchResultItem[];
+    return { ok: true, status: 200, results: Array.isArray(results) ? results : [] };
+  } catch {
+    return { ok: false, status: 503, results: [] };
   }
-  if (!geoRes.ok) {
-    return {
-      ok: false,
-      status: geoRes.status >= 400 && geoRes.status < 500 ? geoRes.status : 502,
-      results: [],
-    };
-  }
-  const results = (await geoRes.json().catch(() => [])) as NominatimSearchResultItem[];
-  return { ok: true, status: 200, results: Array.isArray(results) ? results : [] };
 }
 
 async function resolveCoordinatesWithNominatim(opts: {
@@ -4891,53 +4962,154 @@ async function resolveCoordinatesWithNominatim(opts: {
   const { locationParam, rawLat, rawLng } = opts;
 
   if (Number.isFinite(rawLat) && Number.isFinite(rawLng)) {
-    const revKey = `rev2:${rawLat.toFixed(3)},${rawLng.toFixed(3)}`;
+    const revKey = `rev3:${rawLat.toFixed(4)},${rawLng.toFixed(4)}`;
     const cached = nominatimCache.get(revKey);
     if (cached && cached.expiresAt > Date.now()) {
-      return { ok: true, ...cached.value };
+      return { ok: true, latitude: rawLat, longitude: rawLng, locationName: cached.value.locationName };
     }
 
     const pending = nominatimInFlight.get(revKey);
-    if (pending) return pending;
-
-    const task = (async () => {
-      await waitForNominatimSlot();
-      let locationName = `Map Coordinates (${rawLat.toFixed(2)}, ${rawLng.toFixed(2)})`;
-      const revUrl = new URL('https://nominatim.openstreetmap.org/reverse');
-      revUrl.searchParams.set('format', 'jsonv2');
-      revUrl.searchParams.set('addressdetails', '1');
-      revUrl.searchParams.set('lat', String(rawLat));
-      revUrl.searchParams.set('lon', String(rawLng));
-      revUrl.searchParams.set('zoom', '14');
-
-      const revRes = await fetch(revUrl.toString(), {
-        headers: {
-          'User-Agent': OSM_USER_AGENT,
-          'Accept-Language': 'en',
-        },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (revRes.status === 429) {
+    if (pending) {
+      const resolvedPending = await pending;
+      if (resolvedPending.ok) {
         return {
-          ok: false as const,
-          status: 429,
-          error: 'Location lookup rate limit reached. Please wait a second and try again.',
+          ok: true,
+          latitude: rawLat,
+          longitude: rawLng,
+          locationName: resolvedPending.locationName,
         };
       }
-      if (revRes.ok) {
-        const revData = (await revRes.json().catch(() => ({}))) as {
+      return resolvedPending;
+    }
+
+    const task = (async () => {
+      const coordFallback = `Map Coordinates (${rawLat.toFixed(4)}, ${rawLng.toFixed(4)})`;
+      let locationName = coordFallback;
+      let resolvedFromProvider = false;
+
+      const queryReverseZoom = async (zoomLevel: number) => {
+        await waitForNominatimSlot();
+        const revUrl = new URL('https://nominatim.openstreetmap.org/reverse');
+        revUrl.searchParams.set('format', 'jsonv2');
+        revUrl.searchParams.set('addressdetails', '1');
+        revUrl.searchParams.set('lat', String(rawLat));
+        revUrl.searchParams.set('lon', String(rawLng));
+        revUrl.searchParams.set('zoom', String(zoomLevel));
+
+        const revRes = await fetch(revUrl.toString(), {
+          headers: {
+            'User-Agent': OSM_USER_AGENT,
+            'Accept-Language': 'en',
+          },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!revRes.ok) return null;
+        return (await revRes.json().catch(() => null)) as {
           display_name?: string;
           name?: string;
           type?: string;
           addresstype?: string;
           address?: Record<string, string>;
-        };
+        } | null;
+      };
+
+      try {
+        let revData = await queryReverseZoom(16);
+        const addr16 = revData?.address || {};
+        const hasSettlement = Boolean(
+          addr16.village || addr16.town || addr16.city || addr16.hamlet || addr16.municipality
+        );
+        if (!hasSettlement) {
+          const rev14 = await queryReverseZoom(14);
+          if (rev14 && (rev14.display_name || rev14.address)) {
+            revData = {
+              ...rev14,
+              address: {
+                ...(rev14.address || {}),
+                ...(addr16.county && !rev14.address?.county ? { county: addr16.county } : {}),
+                ...(addr16.state_district && !rev14.address?.state_district
+                  ? { state_district: addr16.state_district }
+                  : {}),
+                ...(addr16.state && !rev14.address?.state ? { state: addr16.state } : {}),
+              },
+            };
+          }
+        }
         if (revData && (revData.display_name || revData.address)) {
-          locationName = formatNominatimDisplayName(revData, locationName);
+          locationName = formatNominatimDisplayName(revData, coordFallback);
+          resolvedFromProvider = locationName !== coordFallback;
+        }
+      } catch {
+        // Fall through to Photon reverse geocode
+      }
+
+      if (!resolvedFromProvider) {
+        try {
+          const photonRevUrl = `https://photon.komoot.io/reverse?lat=${encodeURIComponent(
+            String(rawLat)
+          )}&lon=${encodeURIComponent(String(rawLng))}&lang=en`;
+          const phRes = await fetch(photonRevUrl, {
+            headers: { 'User-Agent': OSM_USER_AGENT },
+            signal: AbortSignal.timeout(4500),
+          });
+          if (phRes.ok) {
+            const phJson = (await phRes.json().catch(() => ({}))) as {
+              features?: Array<{
+                properties?: {
+                  name?: string;
+                  city?: string;
+                  town?: string;
+                  village?: string;
+                  locality?: string;
+                  county?: string;
+                  district?: string;
+                  state?: string;
+                  country?: string;
+                };
+              }>;
+            };
+            const p = phJson.features?.[0]?.properties;
+            if (p) {
+              const locality = p.village || p.town || p.city || p.locality || p.name || '';
+              const taluk = p.county || '';
+              const district = p.district || '';
+              const parts = [
+                locality,
+                taluk &&
+                taluk.toLowerCase() !== locality.toLowerCase() &&
+                taluk.toLowerCase() !== district.toLowerCase()
+                  ? taluk
+                  : '',
+                district && district.toLowerCase() !== locality.toLowerCase() ? district : '',
+                p.state || '',
+                p.country || 'India',
+              ]
+                .map((s) => s.trim())
+                .filter(Boolean);
+              if (parts.length > 0) {
+                locationName = Array.from(new Set(parts)).join(', ');
+                resolvedFromProvider = true;
+              }
+            }
+          }
+        } catch {
+          // Retain coordinate fallback so GPS weather still loads
         }
       }
+
+      if (resolvedFromProvider && NON_ENGLISH_SCRIPT_RE.test(locationName)) {
+        const enMap = await translateBatchServerSafe('en', [locationName]).catch(
+          () => ({} as Record<string, string>)
+        );
+        if (enMap[locationName]?.trim()) {
+          locationName = enMap[locationName].trim();
+        }
+      }
+
       const value = { latitude: rawLat, longitude: rawLng, locationName };
-      nominatimCache.set(revKey, { expiresAt: Date.now() + NOMINATIM_CACHE_TTL_MS, value });
+      if (resolvedFromProvider) {
+        nominatimCache.set(revKey, { expiresAt: Date.now() + NOMINATIM_CACHE_TTL_MS, value });
+      }
       return { ok: true as const, ...value };
     })().finally(() => {
       nominatimInFlight.delete(revKey);
@@ -5179,6 +5351,56 @@ async function resolveCoordinatesWithNominatim(opts: {
         return { ok: true as const, item: bestMatch };
       }
 
+      if (primaryToken) {
+        try {
+          const omRes = await fetch(
+            `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(primaryToken)}&count=15&language=en&format=json&countryCode=IN`,
+            { signal: AbortSignal.timeout(5000) }
+          );
+          if (omRes.ok) {
+            const omJson = (await omRes.json().catch(() => ({}))) as {
+              results?: Array<{
+                name?: string;
+                admin1?: string;
+                admin2?: string;
+                admin3?: string;
+                latitude?: number;
+                longitude?: number;
+              }>;
+            };
+            const regionOrState = stateHint || regionHint;
+            const omHit = (omJson.results || []).find((entry) => {
+              if (!Number.isFinite(entry.latitude) || !Number.isFinite(entry.longitude)) return false;
+              if (!regionOrState) {
+                return geoTokenSimilarity(primaryToken, entry.name || '') >= 0.78;
+              }
+              return (
+                geoTokenSimilarity(regionOrState, entry.admin1 || '') >= 0.78 ||
+                geoTokenSimilarity(regionOrState, entry.admin2 || '') >= 0.78
+              );
+            });
+            if (omHit && omHit.latitude !== undefined && omHit.longitude !== undefined) {
+              return {
+                ok: true as const,
+                item: {
+                  lat: String(omHit.latitude),
+                  lon: String(omHit.longitude),
+                  name: omHit.name || primaryToken,
+                  address: {
+                    village: omHit.name || primaryToken,
+                    state_district: (omHit.admin2 || '').replace(/\s+district$/i, ''),
+                    state: omHit.admin1 || stateHint || regionHint,
+                    country: 'India',
+                  },
+                },
+              };
+            }
+          }
+        } catch {
+          // Ignore Open-Meteo fallback failure
+        }
+      }
+
       return { ok: false as const, status: 404, error: '' };
     };
 
@@ -5387,12 +5609,25 @@ async function fetchOpenWeatherReport(opts: {
 
   const hourly = list.slice(0, 8).map((item) => {
     const dt = new Date((item.dt ?? 0) * 1000);
-    const hr = dt.getUTCHours();
-    const suffix = hr >= 12 ? 'PM' : 'AM';
-    const hr12 = hr % 12 === 0 ? 12 : hr % 12;
+    let timeLabel = '';
+    try {
+      timeLabel = new Intl.DateTimeFormat('en-US', {
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+        timeZone: 'Asia/Kolkata',
+      })
+        .format(dt)
+        .replace(/:00\s/, ' ');
+    } catch {
+      const hr = dt.getUTCHours();
+      const suffix = hr >= 12 ? 'PM' : 'AM';
+      const hr12 = hr % 12 === 0 ? 12 : hr % 12;
+      timeLabel = `${hr12} ${suffix}`;
+    }
     const desc = item.weather?.[0]?.description || 'Clear';
     return {
-      timeLabel: `${hr12} ${suffix}`,
+      timeLabel,
       temperatureC: item.main?.temp ?? null,
       conditionText: desc.charAt(0).toUpperCase() + desc.slice(1),
       iconUri: item.weather?.[0]?.icon
@@ -5420,7 +5655,12 @@ async function fetchOpenWeatherReport(opts: {
   for (const item of list) {
     if (!item.dt) continue;
     const dt = new Date(item.dt * 1000);
-    const key = dt.toISOString().slice(0, 10);
+    let key = '';
+    try {
+      key = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(dt);
+    } catch {
+      key = dt.toISOString().slice(0, 10);
+    }
     const entry = dayMap.get(key) || {
       dt,
       maxTemps: [],
@@ -5436,7 +5676,14 @@ async function fetchOpenWeatherReport(opts: {
     if (typeof item.pop === 'number') entry.pops.push(Math.round(item.pop * 100));
     if (typeof item.rain?.['3h'] === 'number') entry.rainMms.push(item.rain['3h']);
     if (typeof item.wind?.speed === 'number') entry.winds.push(Math.round(item.wind.speed * 3.6));
-    if (item.weather?.[0]?.description && (dt.getUTCHours() === 12 || entry.conditionText === 'Fair')) {
+    const istHour = Number(
+      new Intl.DateTimeFormat('en-US', {
+        hour: 'numeric',
+        hour12: false,
+        timeZone: 'Asia/Kolkata',
+      }).format(dt)
+    );
+    if (item.weather?.[0]?.description && ((istHour >= 11 && istHour <= 15) || entry.conditionText === 'Fair')) {
       const desc = item.weather[0].description;
       entry.conditionText = desc.charAt(0).toUpperCase() + desc.slice(1);
       entry.iconUri = item.weather[0].icon
@@ -5452,12 +5699,12 @@ async function fetchOpenWeatherReport(opts: {
       dateLabel: formatSafeDate(d.dt, {
         day: 'numeric',
         month: 'short',
-        timeZone: 'UTC',
+        timeZone: 'Asia/Kolkata',
       }),
       dayName:
         idx === 0
           ? trServerTemplate(lang, 'Today', undefined, 'आज', 'ಇಂದು')
-          : formatSafeDate(d.dt, { weekday: 'short', timeZone: 'UTC' }),
+          : formatSafeDate(d.dt, { weekday: 'short', timeZone: 'Asia/Kolkata' }),
       conditionText: d.conditionText,
       iconUri: d.iconUri,
       maxTempC: d.maxTemps.length ? Math.max(...d.maxTemps) : null,
@@ -5538,7 +5785,7 @@ async function fetchOpenMeteoReport(opts: {
     'daily',
     'weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,uv_index_max'
   );
-  url.searchParams.set('timezone', 'Asia/Kolkata');
+  url.searchParams.set('timezone', 'auto');
   url.searchParams.set('forecast_days', '5');
 
   const res = await fetch(url.toString(), {
@@ -5554,6 +5801,7 @@ async function fetchOpenMeteoReport(opts: {
   }
 
   const data = (await res.json().catch(() => ({}))) as {
+    utc_offset_seconds?: number;
     current?: {
       time?: string;
       temperature_2m?: number;
@@ -5585,6 +5833,15 @@ async function fetchOpenMeteoReport(opts: {
     };
   };
 
+  const nowMs = Date.now();
+  const utcOffsetMs = (data.utc_offset_seconds ?? 19800) * 1000;
+  const hTimes = data.hourly?.time || [];
+  let startIdx = hTimes.findIndex((t) => {
+    const parsedUtc = Date.parse(t.endsWith('Z') ? t : `${t}Z`);
+    return Number.isFinite(parsedUtc) && parsedUtc - utcOffsetMs >= nowMs - 30 * 60 * 1000;
+  });
+  if (startIdx < 0) startIdx = 0;
+
   const c = data.current || {};
   const temperatureC = typeof c.temperature_2m === 'number' ? c.temperature_2m : null;
   const feelsLikeC = typeof c.apparent_temperature === 'number' ? c.apparent_temperature : null;
@@ -5593,9 +5850,15 @@ async function fetchOpenMeteoReport(opts: {
   const windDirection = degreesToCardinal(c.wind_direction_10m);
   const precipitationMm = typeof c.precipitation === 'number' ? c.precipitation : 0;
   const cloudCover = typeof c.cloud_cover === 'number' ? c.cloud_cover : null;
-  const rainProbability = data.hourly?.precipitation_probability?.[0] ?? (precipitationMm > 0 ? 60 : 0);
+  const rainProbability =
+    data.hourly?.precipitation_probability?.[startIdx] ?? (precipitationMm > 0 ? 60 : 0);
   const uvIndex = typeof data.daily?.uv_index_max?.[0] === 'number' ? data.daily.uv_index_max[0] : null;
-  const thunderstormProbability = (c.weather_code ?? 0) >= 95 ? 75 : 0;
+  const thunderstormProbability =
+    (c.weather_code ?? 0) >= 95
+      ? 75
+      : (data.hourly?.weather_code?.[startIdx] ?? 0) >= 95
+      ? 50
+      : 0;
   const conditionText = describeWmoWeatherCode(c.weather_code, lang);
   const isDaytime = c.is_day !== 0;
 
@@ -5611,11 +5874,6 @@ async function fetchOpenMeteoReport(opts: {
     },
     lang
   );
-
-  const nowMs = Date.now();
-  const hTimes = data.hourly?.time || [];
-  let startIdx = hTimes.findIndex((t) => new Date(t).getTime() >= nowMs);
-  if (startIdx < 0) startIdx = 0;
 
   const hourly = hTimes.slice(startIdx, startIdx + 8).map((tStr, offset) => {
     const idx = startIdx + offset;
@@ -5725,10 +5983,12 @@ app.get('/api/weather', async (req, res) => {
     const rawLng = req.query.lng !== undefined ? Number(req.query.lng) : NaN;
     const passedLocationName =
       typeof req.query.locationName === 'string' ? req.query.locationName.trim() : '';
+    const rawLocationParam =
+      typeof req.query.location === 'string' ? req.query.location.trim() : '';
     const locationParam =
-      typeof req.query.location === 'string' && req.query.location.trim()
-        ? req.query.location.trim()
-        : 'Bengaluru, Karnataka, India';
+      rawLocationParam && rawLocationParam.toLowerCase() !== 'india'
+        ? rawLocationParam
+        : 'Haliyal, Karnataka, India';
 
     const geo =
       Number.isFinite(rawLat) && Number.isFinite(rawLng) && passedLocationName
@@ -5752,6 +6012,8 @@ app.get('/api/weather', async (req, res) => {
       const base = cachedWeather.value.report;
       baseReport = {
         ...base,
+        latitude: geo.latitude,
+        longitude: geo.longitude,
         locationName: geo.locationName,
         current: { ...base.current },
         advisories: buildWeatherAdvisories(
