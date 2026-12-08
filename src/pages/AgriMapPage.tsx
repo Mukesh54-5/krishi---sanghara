@@ -856,12 +856,6 @@ export const AgriMapPage: React.FC = () => {
               {t('agriMap.centeredOn')}{' '}
               <strong className="text-[#17613A]">{displayCenterLabel}</strong>
             </span>
-            <Link
-              to="/eligibility"
-              className="font-semibold text-[#17613A] hover:text-[#F47721] underline"
-            >
-              {t('agriMap.checkEligibilityLink')}
-            </Link>
           </div>
         </div>
 
