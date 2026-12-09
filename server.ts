@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -6425,52 +6426,94 @@ function markGeminiModelCooldown(modelName: string, err: unknown): void {
   }
 }
 
-let cachedGroqChatModels: { expiresAt: number; models: string[] } | null = null;
+const DEFAULT_GROQ_CHAT_MODELS = [
+  'llama-3.3-70b-versatile',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'llama-3.1-8b-instant',
+  'moonshotai/kimi-k2-instruct',
+  'qwen/qwen3-32b',
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+];
 
-async function getAvailableGroqChatModels(groqApiKey: string): Promise<string[]> {
-  if (cachedGroqChatModels && Date.now() < cachedGroqChatModels.expiresAt) {
-    return cachedGroqChatModels.models;
+function getGroqApiKey(): string {
+  let raw = (process.env.GROQ_API_KEY || '').trim();
+  raw = raw.replace(/^['"`]+|['"`]+$/g, '').trim();
+  raw = raw.replace(/^bearer\s+/i, '').trim();
+  if (!raw || /^(your[_-]?groq|replace[_-]?me|changeme)/i.test(raw)) {
+    return '';
   }
-  const res = await fetch('https://api.groq.com/openai/v1/models', {
-    headers: { Authorization: `Bearer ${groqApiKey}` },
-    signal: AbortSignal.timeout(7000),
-  });
-  if (!res.ok) return [];
-  const data = (await res.json()) as {
-    data?: Array<{ id?: string; active?: boolean }>;
-  };
-  const availableIds = (data.data || [])
-    .filter((m) => m.id && m.active !== false)
-    .map((m) => m.id as string)
-    .filter(
-      (id) =>
-        !/whisper|tts|guard|safeguard|orpheus|playai|distil|compound|allam|deepseek-r1|qwen3\.8|qwen\/qwen3\.8/i.test(
-          id
-        )
-    );
-
-  const preferredOrder = [
-    'llama-3.3-70b-versatile',
-    'meta-llama/llama-4-maverick-17b-128e-instruct',
-    'meta-llama/llama-4-scout-17b-16e-instruct',
-    'llama-3.1-8b-instant',
-    'moonshotai/kimi-k2-instruct',
-    'qwen/qwen3-32b',
-    'openai/gpt-oss-120b',
-    'openai/gpt-oss-20b',
-  ];
-  const ranked = [
-    ...preferredOrder.filter((id) => availableIds.includes(id)),
-    ...availableIds.filter((id) => !preferredOrder.includes(id)),
-  ];
-  cachedGroqChatModels = {
-    expiresAt: Date.now() + 10 * 60 * 1000,
-    models: ranked,
-  };
-  return ranked;
+  return raw;
 }
 
+let cachedGroqChatModels: { keyFingerprint: string; expiresAt: number; models: string[] } | null =
+  null;
+let lastGroqKeyFingerprint = '';
 const groqModelCooldownUntil = new Map<string, number>();
+
+function syncGroqKeyState(groqApiKey: string): string {
+  const fingerprint = crypto.createHash('sha256').update(groqApiKey).digest('hex').slice(0, 12);
+  if (lastGroqKeyFingerprint && lastGroqKeyFingerprint !== fingerprint) {
+    cachedGroqChatModels = null;
+    groqModelCooldownUntil.clear();
+  }
+  lastGroqKeyFingerprint = fingerprint;
+  return fingerprint;
+}
+
+async function getAvailableGroqChatModels(groqApiKey: string): Promise<string[]> {
+  const keyFingerprint = syncGroqKeyState(groqApiKey);
+  if (
+    cachedGroqChatModels &&
+    cachedGroqChatModels.keyFingerprint === keyFingerprint &&
+    Date.now() < cachedGroqChatModels.expiresAt
+  ) {
+    return cachedGroqChatModels.models;
+  }
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/models', {
+      headers: { Authorization: `Bearer ${groqApiKey}` },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (res.status === 401 || res.status === 403) {
+      cachedGroqChatModels = null;
+      throw new Error(`Groq API authentication failed (HTTP ${res.status}). Please verify GROQ_API_KEY.`);
+    }
+    if (!res.ok) {
+      return [...DEFAULT_GROQ_CHAT_MODELS];
+    }
+    const data = (await res.json()) as {
+      data?: Array<{ id?: string; active?: boolean }>;
+    };
+    const availableIds = (data.data || [])
+      .filter((m) => m.id && m.active !== false)
+      .map((m) => m.id as string)
+      .filter(
+        (id) =>
+          !/whisper|tts|guard|safeguard|orpheus|playai|distil|compound|allam|deepseek-r1|qwen3\.8|qwen\/qwen3\.8/i.test(
+            id
+          )
+      );
+
+    const ranked = [
+      ...DEFAULT_GROQ_CHAT_MODELS.filter((id) => availableIds.includes(id)),
+      ...availableIds.filter((id) => !DEFAULT_GROQ_CHAT_MODELS.includes(id)),
+    ];
+    const finalModels = ranked.length > 0 ? ranked : [...DEFAULT_GROQ_CHAT_MODELS];
+    cachedGroqChatModels = {
+      keyFingerprint,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      models: finalModels,
+    };
+    return finalModels;
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Groq API authentication failed')) {
+      throw err;
+    }
+    return [...DEFAULT_GROQ_CHAT_MODELS];
+  }
+}
 
 function isGroqModelAvailable(model: string): boolean {
   return Date.now() >= (groqModelCooldownUntil.get(model) ?? 0);
@@ -6631,10 +6674,11 @@ async function callGroqJsonFallback(
   userContent: string,
   options?: { wrapArrayKey?: string }
 ): Promise<string | null> {
-  const groqApiKey = process.env.GROQ_API_KEY?.trim();
+  const groqApiKey = getGroqApiKey();
   if (!groqApiKey) return null;
 
   return enqueueGroqRequest(async () => {
+    syncGroqKeyState(groqApiKey);
     const models = await getAvailableGroqChatModels(groqApiKey);
     if (models.length === 0) {
       throw new Error('No active Groq chat models available for fallback.');
@@ -6733,6 +6777,11 @@ async function callGroqJsonFallback(
           if (res.status === 400 && errText.includes('json_validate_failed')) {
             groqModelCooldownUntil.set(model, Date.now() + 10 * 60 * 1000);
             continue;
+          }
+
+          if (res.status === 401 || res.status === 403) {
+            cachedGroqChatModels = null;
+            throw lastErr;
           }
 
           if (res.status === 400 || res.status === 404 || res.status >= 500) {
@@ -6899,7 +6948,7 @@ async function translateUncachedStrings(
   const geminiReady =
     Boolean(ai) &&
     (isGeminiModelAvailable('gemini-4-hydrogen') || isGeminiModelAvailable('gemini-3.1-flash-lite'));
-  const hasGroq = Boolean(process.env.GROQ_API_KEY?.trim());
+  const hasGroq = Boolean(getGroqApiKey());
 
   if (uncached.length > (geminiReady ? 55 : 24)) {
     const stepSize = geminiReady ? 55 : 24;
@@ -7117,7 +7166,7 @@ async function translateUncachedStringsWithNote(
   try {
     // Re-translate using strict cleanup prompt by tagging via direct call if needed, or delegating
     const ai = getGeminiClient();
-    const hasGroq = Boolean(process.env.GROQ_API_KEY?.trim());
+    const hasGroq = Boolean(getGroqApiKey());
     if (!ai && !hasGroq) return {};
     const targetLangName = getLanguageMeta(lang).aiLanguagePrompt;
     const localizedPmKisan = getLocalizedPmKisan(lang);
@@ -7623,7 +7672,7 @@ async function refineAgriculturalTranscript(
 
   const langMeta = getLanguageMeta(lang);
   const ai = getGeminiClient();
-  const hasGroq = Boolean(process.env.GROQ_API_KEY?.trim());
+  const hasGroq = Boolean(getGroqApiKey());
   if (!ai && !hasGroq) {
     return deterministic;
   }
@@ -7758,6 +7807,7 @@ async function transcribeWithGroqWhisper(
       Authorization: `Bearer ${groqApiKey}`,
     },
     body: formData,
+    signal: AbortSignal.timeout(15000),
   });
 
   const rawText = await groqResponse.text();
@@ -7833,7 +7883,7 @@ app.post('/api/chatbot/transcribe', optionalAuth, async (req: AuthRequest, res) 
     const lang = normalizeLang(language);
 
     const ai = getGeminiClient();
-    const groqApiKey = process.env.GROQ_API_KEY?.trim();
+    const groqApiKey = getGroqApiKey();
     if (!ai && !groqApiKey) {
       return res.status(503).json({
         error: 'Voice transcription is unavailable because no AI transcription API key is configured.',
@@ -8053,7 +8103,7 @@ app.post('/api/chatbot/message', optionalAuth, async (req: AuthRequest, res) => 
     }
 
     const ai = getGeminiClient();
-    const hasGroq = Boolean(process.env.GROQ_API_KEY?.trim());
+    const hasGroq = Boolean(getGroqApiKey());
     if (!ai && !hasGroq) {
       return res.status(503).json({
         error:
