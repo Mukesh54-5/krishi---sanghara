@@ -185,7 +185,7 @@ export const SchemesPage: React.FC = () => {
           <span>{t('schemes.filterHeading')}</span>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
           <div className="relative min-w-0 lg:col-span-2">
             <Search
               className="w-4 h-4 text-[#303030]/50 absolute start-3 top-1/2 -translate-y-1/2"
@@ -200,17 +200,6 @@ export const SchemesPage: React.FC = () => {
               className="w-full ps-9 pe-3 py-2 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:border-[#17613A]"
             />
           </div>
-
-          <select
-            aria-label={t('schemes.govLevelAria')}
-            value={level}
-            onChange={(e) => setLevel(e.target.value)}
-            className="w-full min-w-0 px-3 py-2 text-sm border border-[#E5E7EB] rounded bg-white focus:outline-none focus:border-[#17613A]"
-          >
-            <option value="All">{t('schemes.allGovernments')}</option>
-            <option value="Central">{t('schemes.centralGovOption')}</option>
-            <option value="State">{t('schemes.stateGovOption')}</option>
-          </select>
 
           <select
             aria-label={t('schemes.categoryAria')}
