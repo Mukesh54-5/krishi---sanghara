@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { getSupabaseClient } from '../lib/supabase';
 import type { AuthUser, FarmerProfile } from '../types';
 
@@ -72,6 +72,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [profile, setProfile] = useState<FarmerProfile | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const userRef = useRef<AuthUser | null>(null);
+  userRef.current = user;
+  const lastSyncedTokenRef = useRef<string | null>(null);
+  const inFlightSyncRef = useRef<{ token: string; promise: Promise<AuthUser | null> } | null>(null);
+
+  const isTransientNetworkError = (err: unknown): boolean => {
+    if (err instanceof TypeError) return true;
+    const msg = err instanceof Error ? err.message.toLowerCase() : String(err || '').toLowerCase();
+    return (
+      msg.includes('failed to fetch') ||
+      msg.includes('networkerror') ||
+      msg.includes('network request failed') ||
+      msg.includes('load failed') ||
+      msg.includes('aborted')
+    );
+  };
 
   const syncWithBackend = useCallback(async (authToken: string) => {
     const res = await fetch('/api/profile', {
@@ -82,31 +98,65 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error('Session invalid');
     }
     const data = await res.json();
+    lastSyncedTokenRef.current = authToken;
     setUser(data.user);
     setProfile(data.profile ?? null);
   }, []);
 
   const syncSupabaseSession = useCallback(
     async (accessToken: string, refreshToken?: string | null): Promise<AuthUser | null> => {
-      const res = await fetch('/api/auth/sync', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-          Authorization: `Bearer ${accessToken}`,
-        },
-        credentials: 'same-origin',
-        body: JSON.stringify(refreshToken ? { refreshToken } : {}),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Failed to synchronize authenticated session.');
+      if (inFlightSyncRef.current && inFlightSyncRef.current.token === accessToken) {
+        return inFlightSyncRef.current.promise;
       }
-      const data = await res.json();
-      setToken(accessToken);
-      setUser(data.user ?? null);
-      setProfile(data.profile ?? null);
-      return data.user ?? null;
+
+      const task = (async (): Promise<AuthUser | null> => {
+        const retryDelaysMs = [350, 1000];
+        let lastErr: unknown = null;
+
+        for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+          try {
+            const res = await fetch('/api/auth/sync', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'XMLHttpRequest',
+                Authorization: `Bearer ${accessToken}`,
+              },
+              credentials: 'same-origin',
+              body: JSON.stringify(refreshToken ? { refreshToken } : {}),
+            });
+            if (!res.ok) {
+              const err = await res.json().catch(() => ({}));
+              throw new Error(err.error || 'Failed to synchronize authenticated session.');
+            }
+            const data = await res.json();
+            lastSyncedTokenRef.current = accessToken;
+            setToken(accessToken);
+            setUser(data.user ?? null);
+            setProfile(data.profile ?? null);
+            return data.user ?? null;
+          } catch (err) {
+            lastErr = err;
+            if (!isTransientNetworkError(err) || attempt === retryDelaysMs.length) {
+              throw err;
+            }
+            await new Promise((resolve) => window.setTimeout(resolve, retryDelaysMs[attempt]));
+          }
+        }
+
+        throw lastErr instanceof Error
+          ? lastErr
+          : new Error('Failed to synchronize authenticated session.');
+      })();
+
+      inFlightSyncRef.current = { token: accessToken, promise: task };
+      try {
+        return await task;
+      } finally {
+        if (inFlightSyncRef.current?.promise === task) {
+          inFlightSyncRef.current = null;
+        }
+      }
     },
     []
   );
@@ -121,6 +171,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return false;
       }
       const data = await res.json();
+      if (data.token) {
+        lastSyncedTokenRef.current = data.token;
+      }
       setToken(data.token ?? null);
       setUser(data.user ?? null);
       setProfile(data.profile ?? null);
@@ -158,6 +211,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             ).catch(async () => {
               const restored = await restoreCookieSession();
               if (!restored && active) {
+                lastSyncedTokenRef.current = null;
                 setToken(null);
                 setUser(null);
                 setProfile(null);
@@ -166,6 +220,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           } else if (active) {
             const restored = await restoreCookieSession();
             if (!restored && active) {
+              lastSyncedTokenRef.current = null;
               setToken(null);
               setUser(null);
               setProfile(null);
@@ -175,6 +230,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           const { data: listener } = sb.auth.onAuthStateChange(async (event, session) => {
             if (!active) return;
             if (event === 'SIGNED_OUT') {
+              lastSyncedTokenRef.current = null;
               setToken(null);
               setUser(null);
               setProfile(null);
@@ -184,8 +240,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') &&
               session?.access_token
             ) {
+              if (lastSyncedTokenRef.current === session.access_token && userRef.current) {
+                return;
+              }
               await syncSupabaseSession(session.access_token, session.refresh_token).catch(
                 (err) => {
+                  if (isTransientNetworkError(err)) {
+                    // Keep the refreshed token locally so subsequent API calls continue seamlessly
+                    // once the browser tab/network resumes without throwing a false runtime error.
+                    setToken(session.access_token);
+                    console.warn('Supabase auth state sync deferred due to transient network error.');
+                    return;
+                  }
                   console.error('Supabase auth state sync error:', err);
                 }
               );
@@ -443,6 +509,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error(data.error || fallbackMsg);
     }
 
+    if (data.token) {
+      lastSyncedTokenRef.current = data.token;
+    }
     setToken(data.token);
     setUser(data.user);
     setProfile(data.profile ?? null);
@@ -499,6 +568,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     if (data.token) {
+      lastSyncedTokenRef.current = data.token;
       setToken(data.token);
       setUser(data.user);
       setProfile(data.profile ?? null);
@@ -567,6 +637,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (sb) {
       await sb.auth.signOut().catch(() => {});
     }
+    lastSyncedTokenRef.current = null;
     setToken(null);
     setUser(null);
     setProfile(null);
