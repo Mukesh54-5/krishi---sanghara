@@ -6265,7 +6265,7 @@ const SITE_PAGES_CATALOG = [
     keywords: 'home landing krishi sangrah overview popular workflow',
   },
   {
-    title: 'Government Schemes Directory',
+    title: 'Government Schemes',
     description: 'Search and filter verified Central Government and all 28 Indian States agricultural schemes by category, state, and farmer category.',
     path: '/schemes',
     category: 'Schemes & Eligibility',
