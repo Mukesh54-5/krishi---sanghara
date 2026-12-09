@@ -56,11 +56,16 @@ const WeatherIcon: React.FC<{
   return <CloudSun className={`${className} text-[#207747]`} aria-hidden="true" />;
 };
 
-const HALIYAL_FALLBACK_LOCATION = 'Haliyal, Karnataka, India';
+const HALIYAL_FALLBACK_LOCATION = 'Haliyal, Uttara Kannada, Karnataka, India';
+const HALIYAL_DEFAULT_COORDS = {
+  lat: 15.3299733,
+  lng: 74.7646665,
+};
 
 function normalizeDefaultWeatherLocation(raw: string): string {
   const trimmed = (raw || '').trim();
-  if (!trimmed || trimmed.toLowerCase() === 'india') {
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === 'india' || lower === 'karnataka' || lower === 'karnataka, india') {
     return HALIYAL_FALLBACK_LOCATION;
   }
   return trimmed;
@@ -78,9 +83,20 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
   const [loading, setLoading] = useState(true);
   const [locating, setLocating] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const lastQueryRef = useRef<{ location?: string; lat?: number; lng?: number }>({
-    location: safeDefaultLocation,
-  });
+  const lastQueryRef = useRef<{
+    location?: string;
+    lat?: number;
+    lng?: number;
+    locationName?: string;
+  }>(
+    safeDefaultLocation === HALIYAL_FALLBACK_LOCATION
+      ? {
+          lat: HALIYAL_DEFAULT_COORDS.lat,
+          lng: HALIYAL_DEFAULT_COORDS.lng,
+          locationName: HALIYAL_FALLBACK_LOCATION,
+        }
+      : { location: safeDefaultLocation }
+  );
 
   const reportRef = useRef<WeatherReport | null>(null);
   reportRef.current = report;
@@ -90,7 +106,7 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
 
   const loadWeather = useCallback(
     async (
-      params: { location?: string; lat?: number; lng?: number },
+      params: { location?: string; lat?: number; lng?: number; locationName?: string },
       langOverride?: string,
       silent = false,
       options?: { syncInputOnSuccess?: boolean; keepExistingError?: boolean }
@@ -135,13 +151,23 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
     if (loadedLocationRef.current !== safeDefaultLocation) {
       loadedLocationRef.current = safeDefaultLocation;
       setQueryInput(safeDefaultLocation);
-      void loadWeather({ location: safeDefaultLocation }, currentLang, false);
+      const initialParams =
+        safeDefaultLocation === HALIYAL_FALLBACK_LOCATION
+          ? {
+              lat: HALIYAL_DEFAULT_COORDS.lat,
+              lng: HALIYAL_DEFAULT_COORDS.lng,
+              locationName: HALIYAL_FALLBACK_LOCATION,
+            }
+          : { location: safeDefaultLocation };
+      void loadWeather(initialParams, currentLang, false);
       return;
     }
     const existing = reportRef.current;
     if (!existing) return;
     const isGpsActive =
-      lastQueryRef.current.lat !== undefined && lastQueryRef.current.lng !== undefined;
+      lastQueryRef.current.lat !== undefined &&
+      lastQueryRef.current.lng !== undefined &&
+      !lastQueryRef.current.locationName;
     void loadWeather(lastQueryRef.current, currentLang, true, {
       syncInputOnSuccess: isGpsActive,
     });
@@ -180,12 +206,22 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
     e.preventDefault();
     stopActiveGpsWatch();
     setLocating(false);
-    const targetLocation = queryInput.trim() || safeDefaultLocation;
-    if (!queryInput.trim()) {
-      setQueryInput(targetLocation);
-    }
+    const trimmed = queryInput.trim();
     lastErrorKindRef.current = 'weather';
-    void loadWeather({ location: targetLocation });
+    if (!trimmed) {
+      setQueryInput(safeDefaultLocation);
+      if (safeDefaultLocation === HALIYAL_FALLBACK_LOCATION) {
+        void loadWeather({
+          lat: HALIYAL_DEFAULT_COORDS.lat,
+          lng: HALIYAL_DEFAULT_COORDS.lng,
+          locationName: HALIYAL_FALLBACK_LOCATION,
+        });
+      } else {
+        void loadWeather({ location: safeDefaultLocation });
+      }
+      return;
+    }
+    void loadWeather({ location: trimmed });
   };
 
   const failGpsWithoutFallback = useCallback((message: string) => {
@@ -363,8 +399,9 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
       lastQueryRef.current.lat !== undefined &&
       lastQueryRef.current.lng !== undefined
     ) {
+      const isGpsActive = !lastQueryRef.current.locationName;
       void loadWeather(lastQueryRef.current, currentLang, false, {
-        syncInputOnSuccess: true,
+        syncInputOnSuccess: isGpsActive,
       });
       return;
     }

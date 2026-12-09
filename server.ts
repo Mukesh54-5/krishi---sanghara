@@ -4665,6 +4665,28 @@ app.post('/api/maps/directions', async (req, res) => {
   }
 });
 
+const TALUK_DISPLAY_PART_RE =
+  /(?:\b(?:taluk|taluka|taluku)\b|ತಾಲೂಕು|ತಾಲ್ಲೂಕು|तालुका|तालुक|তালুক|তালুকা|તાલુકો|તાલુકા|తాలూకా|தாலுகா|താലൂക്ക്|ତାଲୁକ|ତାଲୁକା|ਤਾਲੁਕਾ)/i;
+
+function stripTalukPartsFromLocation(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const cleaned = trimmed
+    .split(',')
+    .map((p) => p.trim())
+    .filter((p) => Boolean(p) && !TALUK_DISPLAY_PART_RE.test(p));
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const part of cleaned) {
+    const key = part.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(part);
+    }
+  }
+  return deduped.length > 0 ? deduped.join(', ') : trimmed;
+}
+
 function formatNominatimDisplayName(
   item: {
     display_name?: string;
@@ -4673,7 +4695,8 @@ function formatNominatimDisplayName(
     addresstype?: string;
     address?: Record<string, string>;
   },
-  fallback: string
+  fallback: string,
+  includeTaluk = true
 ): string {
   const addr = item.address || {};
   const addrType = (item.addresstype || item.type || '').toLowerCase();
@@ -4695,11 +4718,13 @@ function formatNominatimDisplayName(
     addr.hamlet ||
     addr.municipality ||
     '';
+  const rawName = item.name && (!includeTaluk ? !TALUK_DISPLAY_PART_RE.test(item.name) : true) ? item.name : '';
+  const countyFallback = includeTaluk || !TALUK_DISPLAY_PART_RE.test(addr.county || '') ? addr.county || '' : '';
   const locality = isSettlement
-    ? item.name || settlementName || addr.suburb || addr.locality || addr.county || ''
-    : settlementName || addr.suburb || addr.locality || item.name || addr.county || '';
-  const taluk = addr.county || addr.subdistrict || '';
-  const district = addr.state_district || addr.district || addr.county || '';
+    ? rawName || settlementName || addr.suburb || addr.locality || countyFallback
+    : settlementName || addr.suburb || addr.locality || rawName || countyFallback;
+  const taluk = includeTaluk ? addr.county || addr.subdistrict || '' : '';
+  const district = addr.state_district || addr.district || (includeTaluk ? addr.county || '' : countyFallback);
   const state = addr.state || '';
   const country = addr.country || 'India';
   const parts = [
@@ -4714,12 +4739,13 @@ function formatNominatimDisplayName(
     country,
   ]
     .map((p) => p.trim())
-    .filter(Boolean);
+    .filter((p) => Boolean(p) && (includeTaluk || !TALUK_DISPLAY_PART_RE.test(p)));
 
   if (parts.length > 0) {
     return Array.from(new Set(parts)).join(', ');
   }
-  return item.display_name || fallback;
+  const rawFallback = item.display_name || fallback;
+  return includeTaluk ? rawFallback : stripTalukPartsFromLocation(rawFallback);
 }
 
 type NominatimSearchResultItem = {
@@ -4955,14 +4981,15 @@ async function resolveCoordinatesWithNominatim(opts: {
   rawLat: number;
   rawLng: number;
   lang: SupportedLang;
+  includeTaluk?: boolean;
 }): Promise<
   | { ok: true; latitude: number; longitude: number; locationName: string }
   | { ok: false; status: number; error: string }
 > {
-  const { locationParam, rawLat, rawLng } = opts;
+  const { locationParam, rawLat, rawLng, includeTaluk = true } = opts;
 
   if (Number.isFinite(rawLat) && Number.isFinite(rawLng)) {
-    const revKey = `rev3:${rawLat.toFixed(4)},${rawLng.toFixed(4)}`;
+    const revKey = `rev3:${includeTaluk ? 't1' : 't0'}:${rawLat.toFixed(4)},${rawLng.toFixed(4)}`;
     const cached = nominatimCache.get(revKey);
     if (cached && cached.expiresAt > Date.now()) {
       return { ok: true, latitude: rawLat, longitude: rawLng, locationName: cached.value.locationName };
@@ -5036,7 +5063,7 @@ async function resolveCoordinatesWithNominatim(opts: {
           }
         }
         if (revData && (revData.display_name || revData.address)) {
-          locationName = formatNominatimDisplayName(revData, coordFallback);
+          locationName = formatNominatimDisplayName(revData, coordFallback, includeTaluk);
           resolvedFromProvider = locationName !== coordFallback;
         }
       } catch {
@@ -5071,7 +5098,7 @@ async function resolveCoordinatesWithNominatim(opts: {
             const p = phJson.features?.[0]?.properties;
             if (p) {
               const locality = p.village || p.town || p.city || p.locality || p.name || '';
-              const taluk = p.county || '';
+              const taluk = includeTaluk ? p.county || '' : '';
               const district = p.district || '';
               const parts = [
                 locality,
@@ -5085,7 +5112,7 @@ async function resolveCoordinatesWithNominatim(opts: {
                 p.country || 'India',
               ]
                 .map((s) => s.trim())
-                .filter(Boolean);
+                .filter((s) => Boolean(s) && (includeTaluk || !TALUK_DISPLAY_PART_RE.test(s)));
               if (parts.length > 0) {
                 locationName = Array.from(new Set(parts)).join(', ');
                 resolvedFromProvider = true;
@@ -5120,7 +5147,7 @@ async function resolveCoordinatesWithNominatim(opts: {
   }
 
   let normalizedQuery = locationParam.replace(/\s*,\s*/g, ', ').replace(/\s+/g, ' ').trim();
-  const fwdKey = `fwd2:${normalizedQuery.toLowerCase()}`;
+  const fwdKey = `fwd2:${includeTaluk ? 't1' : 't0'}:${normalizedQuery.toLowerCase()}`;
   const cached = nominatimCache.get(fwdKey);
   if (cached && cached.expiresAt > Date.now()) {
     return { ok: true, ...cached.value };
@@ -5440,7 +5467,7 @@ async function resolveCoordinatesWithNominatim(opts: {
     const value = {
       latitude: parsedLat,
       longitude: parsedLon,
-      locationName: formatNominatimDisplayName(resolved.item, normalizedQuery),
+      locationName: formatNominatimDisplayName(resolved.item, normalizedQuery, includeTaluk),
     };
     nominatimCache.set(fwdKey, {
       expiresAt: Date.now() + NOMINATIM_CACHE_TTL_MS,
@@ -5475,6 +5502,7 @@ app.get('/api/maps/geocode', async (req, res) => {
       rawLat,
       rawLng,
       lang,
+      includeTaluk: false,
     });
 
     if (!geo.ok) {
@@ -5488,17 +5516,18 @@ app.get('/api/maps/geocode', async (req, res) => {
       return res.status(geo.status).json({ error: errMsg });
     }
 
-    let localizedName = geo.locationName;
+    const cleanCanonicalName = stripTalukPartsFromLocation(geo.locationName);
+    let localizedName = cleanCanonicalName;
     if (lang !== 'en' || hasWrongIndianScript(localizedName, lang)) {
       const trMap = await translateBatchServerSafe(lang, [localizedName]);
-      localizedName = trMap[localizedName] || localizedName;
+      localizedName = stripTalukPartsFromLocation(trMap[localizedName] || localizedName);
     }
 
     res.json({
       latitude: geo.latitude,
       longitude: geo.longitude,
       locationName: localizedName,
-      canonicalLocationName: geo.locationName,
+      canonicalLocationName: cleanCanonicalName,
     });
   } catch (error) {
     console.error('Nominatim Geocode API error:', error);
@@ -5988,7 +6017,7 @@ app.get('/api/weather', async (req, res) => {
     const locationParam =
       rawLocationParam && rawLocationParam.toLowerCase() !== 'india'
         ? rawLocationParam
-        : 'Haliyal, Karnataka, India';
+        : 'Haliyal, Uttara Kannada, Karnataka, India';
 
     const geo =
       Number.isFinite(rawLat) && Number.isFinite(rawLng) && passedLocationName

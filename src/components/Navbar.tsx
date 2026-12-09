@@ -87,7 +87,6 @@ export const Navbar: React.FC = () => {
     { label: t('nav.allSchemes'), to: '/schemes' },
     { label: t('nav.centralSchemes'), to: '/schemes?level=Central' },
     { label: t('nav.stateSchemes'), to: '/schemes?level=State' },
-    { label: t('nav.eligibilityChecker'), to: '/eligibility' },
   ];
 
   const farmingItems: DropdownItem[] = [
