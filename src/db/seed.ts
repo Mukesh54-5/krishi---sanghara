@@ -1,7 +1,14 @@
 import bcrypt from 'bcryptjs';
-import { eq } from 'drizzle-orm';
+import { desc, eq } from 'drizzle-orm';
 import { db } from './index.ts';
-import { agricultureItems, farmerProfiles, schemes, users } from './schema.ts';
+import {
+  agricultureItems,
+  farmerProfiles,
+  recentlyViewedSchemes,
+  schemeNotifications,
+  schemes,
+  users,
+} from './schema.ts';
 import {
   recordSchemeNotification,
   seedBaselineSchemeNotifications,
@@ -25,19 +32,107 @@ const DEPRECATED_SCHEME_SLUGS = [
   'puducherry-farmer-crop-input-subsidy',
 ];
 
+function jsonDeepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a === undefined || b === undefined) return a === b;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!jsonDeepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (typeof a === 'object' && typeof b === 'object') {
+    const aObj = a as Record<string, unknown>;
+    const bObj = b as Record<string, unknown>;
+    const aKeys = Object.keys(aObj).filter((k) => aObj[k] !== undefined);
+    const bKeys = Object.keys(bObj).filter((k) => bObj[k] !== undefined);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const key of bKeys) {
+      if (!Object.prototype.hasOwnProperty.call(aObj, key)) return false;
+      if (!jsonDeepEqual(aObj[key], bObj[key])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+async function deduplicateRecentlyViewedSchemes(): Promise<void> {
+  try {
+    const rows = await db
+      .select({
+        id: recentlyViewedSchemes.id,
+        userId: recentlyViewedSchemes.userId,
+        schemeId: recentlyViewedSchemes.schemeId,
+        viewedAt: recentlyViewedSchemes.viewedAt,
+      })
+      .from(recentlyViewedSchemes)
+      .orderBy(desc(recentlyViewedSchemes.viewedAt));
+
+    const seenPairs = new Set<string>();
+    const duplicateIds: number[] = [];
+    for (const row of rows) {
+      const pairKey = `${row.userId}:${row.schemeId}`;
+      if (seenPairs.has(pairKey)) {
+        duplicateIds.push(row.id);
+      } else {
+        seenPairs.add(pairKey);
+      }
+    }
+
+    if (duplicateIds.length > 0) {
+      const CHUNK = 25;
+      for (let i = 0; i < duplicateIds.length; i += CHUNK) {
+        await Promise.all(
+          duplicateIds.slice(i, i + CHUNK).map((id) =>
+            db.delete(recentlyViewedSchemes).where(eq(recentlyViewedSchemes.id, id))
+          )
+        );
+      }
+    }
+  } catch (err) {
+    console.warn('Recently viewed deduplication skipped:', err);
+  }
+}
+
 async function runSeed() {
   const existingSchemes = await db
     .select({
+      id: schemes.id,
       slug: schemes.slug,
+      name: schemes.name,
+      shortName: schemes.shortName,
+      governmentLevel: schemes.governmentLevel,
       stateName: schemes.stateName,
+      category: schemes.category,
+      targetCategories: schemes.targetCategories,
+      overview: schemes.overview,
+      objectives: schemes.objectives,
+      benefits: schemes.benefits,
+      eligibilitySummary: schemes.eligibilitySummary,
+      eligibilityRules: schemes.eligibilityRules,
+      requiredDocuments: schemes.requiredDocuments,
+      applicationProcedure: schemes.applicationProcedure,
       officialUrl: schemes.officialUrl,
       logoUrl: schemes.logoUrl,
       lastVerifiedDate: schemes.lastVerifiedDate,
-      eligibilityRules: schemes.eligibilityRules,
+      isPopular: schemes.isPopular,
     })
     .from(schemes);
 
-  const existingMap = new Map(existingSchemes.map((s) => [s.slug, s]));
+  const existingMap = new Map<string, (typeof existingSchemes)[number]>();
+  const duplicateSchemeIds: number[] = [];
+  for (const row of existingSchemes) {
+    if (existingMap.has(row.slug)) {
+      duplicateSchemeIds.push(row.id);
+    } else {
+      existingMap.set(row.slug, row);
+    }
+  }
+
+  for (const dupId of duplicateSchemeIds) {
+    await db.delete(schemes).where(eq(schemes.id, dupId));
+  }
 
   for (const deprecatedSlug of DEPRECATED_SCHEME_SLUGS) {
     if (existingMap.has(deprecatedSlug)) {
@@ -51,11 +146,23 @@ async function runSeed() {
     const current = existingMap.get(item.slug);
     return (
       current &&
-      (current.stateName !== item.stateName ||
+      (current.name !== item.name ||
+        current.shortName !== item.shortName ||
+        current.governmentLevel !== item.governmentLevel ||
+        current.stateName !== item.stateName ||
+        current.category !== item.category ||
+        current.overview !== item.overview ||
+        current.benefits !== item.benefits ||
+        current.eligibilitySummary !== item.eligibilitySummary ||
         current.officialUrl !== item.officialUrl ||
         current.logoUrl !== item.logoUrl ||
         current.lastVerifiedDate !== item.lastVerifiedDate ||
-        JSON.stringify(current.eligibilityRules) !== JSON.stringify(item.eligibilityRules))
+        Boolean(current.isPopular) !== Boolean(item.isPopular) ||
+        !jsonDeepEqual(current.targetCategories, item.targetCategories) ||
+        !jsonDeepEqual(current.objectives, item.objectives) ||
+        !jsonDeepEqual(current.eligibilityRules, item.eligibilityRules) ||
+        !jsonDeepEqual(current.requiredDocuments, item.requiredDocuments) ||
+        !jsonDeepEqual(current.applicationProcedure, item.applicationProcedure))
     );
   });
 
@@ -93,37 +200,70 @@ async function runSeed() {
   }
 
   if (changedSchemes.length > 0) {
-    const updateResults = await Promise.all(
-      changedSchemes.map((item) =>
-        db
-          .update(schemes)
-          .set({
-            name: item.name,
-            shortName: item.shortName,
-            governmentLevel: item.governmentLevel,
-            stateName: item.stateName,
-            category: item.category,
-            targetCategories: item.targetCategories,
-            overview: item.overview,
-            objectives: item.objectives,
-            benefits: item.benefits,
-            eligibilitySummary: item.eligibilitySummary,
-            eligibilityRules: item.eligibilityRules,
-            requiredDocuments: item.requiredDocuments,
-            applicationProcedure: item.applicationProcedure,
-            officialUrl: item.officialUrl,
-            logoUrl: item.logoUrl,
-            lastVerifiedDate: item.lastVerifiedDate,
-            isPopular: item.isPopular,
-          })
-          .where(eq(schemes.slug, item.slug))
-          .returning()
-      )
-    );
-    updatedSchemeRows = updateResults.flat();
+    const CHUNK = 20;
+    for (let i = 0; i < changedSchemes.length; i += CHUNK) {
+      const updateResults = await Promise.all(
+        changedSchemes.slice(i, i + CHUNK).map((item) =>
+          db
+            .update(schemes)
+            .set({
+              name: item.name,
+              shortName: item.shortName,
+              governmentLevel: item.governmentLevel,
+              stateName: item.stateName,
+              category: item.category,
+              targetCategories: item.targetCategories,
+              overview: item.overview,
+              objectives: item.objectives,
+              benefits: item.benefits,
+              eligibilitySummary: item.eligibilitySummary,
+              eligibilityRules: item.eligibilityRules,
+              requiredDocuments: item.requiredDocuments,
+              applicationProcedure: item.applicationProcedure,
+              officialUrl: item.officialUrl,
+              logoUrl: item.logoUrl,
+              lastVerifiedDate: item.lastVerifiedDate,
+              isPopular: item.isPopular,
+            })
+            .where(eq(schemes.slug, item.slug))
+            .returning()
+        )
+      );
+      updatedSchemeRows.push(...updateResults.flat());
+    }
   }
 
   try {
+    // Remove orphaned scheme notifications pointing to deleted schemes
+    const liveSlugs = new Set([
+      ...existingMap.keys(),
+      ...INITIAL_SCHEMES.map((s) => s.slug),
+    ]);
+    try {
+      const allNotifs = await db
+        .select({
+          id: schemeNotifications.id,
+          schemeSlug: schemeNotifications.schemeSlug,
+          eventKey: schemeNotifications.eventKey,
+        })
+        .from(schemeNotifications);
+
+      const seenEventKeys = new Set<string>();
+      const staleNotifIds: number[] = [];
+      for (const n of allNotifs) {
+        if (!liveSlugs.has(n.schemeSlug) || seenEventKeys.has(n.eventKey)) {
+          staleNotifIds.push(n.id);
+        } else {
+          seenEventKeys.add(n.eventKey);
+        }
+      }
+      for (const id of staleNotifIds) {
+        await db.delete(schemeNotifications).where(eq(schemeNotifications.id, id));
+      }
+    } catch {
+      // Ignore if notification tables use fallback store
+    }
+
     if (!hadInitialSchemes) {
       await seedBaselineSchemeNotifications(db);
     } else {
@@ -155,6 +295,7 @@ async function runSeed() {
   }
 
   await syncAgricultureItems(db);
+  await deduplicateRecentlyViewedSchemes();
 
   // Ensure demo admin account exists for project evaluation
   const adminEmail = 'admin@farmerportal.edu';
@@ -251,6 +392,7 @@ export async function syncAgricultureItems(
 ): Promise<{ deleted: number; inserted: number; updated: number }> {
   const existingAgri = await targetDb
     .select({
+      id: agricultureItems.id,
       slug: agricultureItems.slug,
       section: agricultureItems.section,
       title: agricultureItems.title,
@@ -263,11 +405,23 @@ export async function syncAgricultureItems(
     .from(agricultureItems);
 
   const canonicalSlugSet = new Set(canonicalItems.map((i) => i.slug));
-  const existingAgriMap = new Map(existingAgri.map((a) => [a.slug, a]));
+  const existingAgriMap = new Map<string, (typeof existingAgri)[number]>();
+  const duplicateAgriIds: number[] = [];
+  for (const row of existingAgri) {
+    if (existingAgriMap.has(row.slug)) {
+      duplicateAgriIds.push(row.id);
+    } else {
+      existingAgriMap.set(row.slug, row);
+    }
+  }
 
-  const removedSlugs = existingAgri
-    .filter((row) => !canonicalSlugSet.has(row.slug))
-    .map((row) => row.slug);
+  for (const dupId of duplicateAgriIds) {
+    await targetDb.delete(agricultureItems).where(eq(agricultureItems.id, dupId));
+  }
+
+  const removedSlugs = Array.from(existingAgriMap.keys()).filter(
+    (slug) => !canonicalSlugSet.has(slug)
+  );
 
   if (removedSlugs.length > 0) {
     const CHUNK = 25;

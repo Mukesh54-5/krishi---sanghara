@@ -8,7 +8,7 @@ import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import { asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq } from 'drizzle-orm';
 import type { ViteDevServer } from 'vite';
 import { db } from './src/db/index.ts';
 import {
@@ -1332,10 +1332,34 @@ app.post('/api/schemes/:id/view', requireAuth, async (req: AuthRequest, res) => 
     if (Number.isNaN(schemeId)) {
       return res.status(400).json({ error: 'Invalid scheme ID.' });
     }
-    await db.insert(recentlyViewedSchemes).values({
-      userId: req.dbUser!.id,
-      schemeId,
-    });
+    const userId = req.dbUser!.id;
+    const now = new Date();
+    const existingViews = await db
+      .select({ id: recentlyViewedSchemes.id })
+      .from(recentlyViewedSchemes)
+      .where(
+        and(
+          eq(recentlyViewedSchemes.userId, userId),
+          eq(recentlyViewedSchemes.schemeId, schemeId)
+        )
+      )
+      .orderBy(desc(recentlyViewedSchemes.viewedAt));
+
+    if (existingViews.length > 0) {
+      await db
+        .update(recentlyViewedSchemes)
+        .set({ viewedAt: now })
+        .where(eq(recentlyViewedSchemes.id, existingViews[0].id));
+      for (const dup of existingViews.slice(1)) {
+        await db.delete(recentlyViewedSchemes).where(eq(recentlyViewedSchemes.id, dup.id));
+      }
+    } else {
+      await db.insert(recentlyViewedSchemes).values({
+        userId,
+        schemeId,
+        viewedAt: now,
+      });
+    }
     res.json({ ok: true });
   } catch (error) {
     console.error('Track scheme view error:', error);
@@ -4507,6 +4531,23 @@ app.post('/api/maps/verified-services', requireAuth, async (req: AuthRequest, re
       return res.status(400).json({ error: 'Valid coordinates in India are required.' });
     }
 
+    const existingServices = await db
+      .select()
+      .from(verifiedAgriServices)
+      .where(eq(verifiedAgriServices.category, cleanCat));
+
+    const duplicate = existingServices.find(
+      (s) =>
+        s.name.trim().toLowerCase() === cleanName.toLowerCase() &&
+        Math.abs(Number(s.latitude) - latNum) < 0.0005 &&
+        Math.abs(Number(s.longitude) - lngNum) < 0.0005
+    );
+
+    if (duplicate) {
+      verifiedAgriTableMissingUntil = 0;
+      return res.status(200).json({ service: duplicate });
+    }
+
     const [created] = await db
       .insert(verifiedAgriServices)
       .values({
@@ -6293,35 +6334,35 @@ const SITE_PAGES_CATALOG = [
     keywords: 'map openstreetmap leaflet nominatim overpass nearby agri center mandi apmc soil lab kvk raitha samparka seed fertilizer tractor veterinary',
   },
   {
-    title: 'Crops Information (32 Varieties)',
+    title: 'Crops Information (300 Varieties)',
     description: 'Complete Indian crop guide: Cereals, Millets, Pulses, Oilseeds, Cash & Fibre, Plantation, Spices, Vegetables, and Fruits.',
     path: '/agriculture/crop',
     category: 'Agriculture Knowledge',
     keywords: 'crops paddy wheat ragi maize jowar bajra pulses oilseeds cotton sugarcane spices vegetables fruits kharif rabi',
   },
   {
-    title: 'Soil Information (12 Soil Profiles)',
+    title: 'Soil Information (92 Soil Profiles)',
     description: 'Alluvial, Black Cotton, Red, Laterite, Mountain, Coastal, Alkaline, Saline, and Desert soil pH, crops, and reclamation.',
     path: '/agriculture/soil',
     category: 'Agriculture Knowledge',
     keywords: 'soil red black cotton alluvial laterite coastal saline alkaline desert ph reclamation fertility',
   },
   {
-    title: 'Farm Animals & Livestock (12 Guides)',
+    title: 'Farm Animals & Livestock (132 Guides)',
     description: 'Dairy cattle, buffaloes, goats, sheep, poultry, fisheries, and beekeeping breeds, feed, housing, and care.',
     path: '/agriculture/animal',
     category: 'Agriculture Knowledge',
     keywords: 'animals livestock cattle cow buffalo goat sheep poultry fish aquaculture honeybee dairy',
   },
   {
-    title: 'Organic Farming (10 Practices)',
+    title: 'Organic Farming (90 Practices)',
     description: 'Vermicompost, FYM, Biofertilizers, Green Manuring, Jeevamrutha Natural Farming, Neem Biopesticides, and Crop Rotation.',
     path: '/agriculture/organic',
     category: 'Agriculture Knowledge',
     keywords: 'organic compost vermicompost biofertilizer green manure jeevamrutha natural farming neem traps',
   },
   {
-    title: 'Inorganic Farming & Nutrient Stewardship (10 Guides)',
+    title: 'Inorganic Farming & Nutrient Stewardship (70 Guides)',
     description: 'Urea, DAP, SSP, MOP Potash, Zinc, Boron, Sulphur, Soil Health Card INM, and safe agrochemical PHI practices.',
     path: '/agriculture/inorganic',
     category: 'Agriculture Knowledge',
@@ -8984,6 +9025,9 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
+    void ensureSeeded().catch((err) => {
+      console.warn('Startup database sync skipped:', err);
+    });
   });
 }
 

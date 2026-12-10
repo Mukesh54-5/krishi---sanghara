@@ -98,6 +98,15 @@ CREATE TABLE IF NOT EXISTS public.recently_viewed_schemes (
   viewed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+DELETE FROM public.recently_viewed_schemes a
+USING public.recently_viewed_schemes b
+WHERE a.user_id = b.user_id
+  AND a.scheme_id = b.scheme_id
+  AND (a.viewed_at < b.viewed_at OR (a.viewed_at = b.viewed_at AND a.id < b.id));
+
+CREATE UNIQUE INDEX IF NOT EXISTS recently_viewed_schemes_user_scheme_uidx
+  ON public.recently_viewed_schemes (user_id, scheme_id);
+
 CREATE TABLE IF NOT EXISTS public.verified_agri_services (
   id SERIAL PRIMARY KEY,
   category TEXT NOT NULL,
