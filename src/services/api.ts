@@ -26,6 +26,55 @@ function authHeaders(token?: string | null): Record<string, string> {
   return headers;
 }
 
+export function isTransientNetworkError(err: unknown): boolean {
+  if (err instanceof TypeError) return true;
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err || '').toLowerCase();
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('network request failed') ||
+    msg.includes('load failed') ||
+    msg.includes('fetch')
+  );
+}
+
+async function fetchWithRetry(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  options?: { maxRetries?: number; fallbackMessage?: string }
+): Promise<Response> {
+  const method = (init?.method || 'GET').toUpperCase();
+  const isSafeRead = method === 'GET' || method === 'HEAD';
+  const maxRetries = options?.maxRetries ?? (isSafeRead ? 2 : 1);
+  const fallbackMessage =
+    options?.fallbackMessage ||
+    'Unable to connect to the server. Please check your connection and try again.';
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await fetch(input, init);
+      if (isSafeRead && res.status >= 502 && res.status <= 504 && attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (isTransientNetworkError(err) && attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
+        continue;
+      }
+      break;
+    }
+  }
+
+  if (isTransientNetworkError(lastErr)) {
+    throw new Error(fallbackMessage);
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(fallbackMessage);
+}
+
 const API_CACHE_TTL_MS = 5 * 60 * 1000;
 const schemeListCache = new Map<string, { expiresAt: number; data: Scheme[] }>();
 const schemeListPromiseCache = new Map<string, Promise<Scheme[]>>();
@@ -73,7 +122,10 @@ export async function fetchSchemes(params?: {
   }
 
   const reqPromise = (async () => {
-    const res = await fetch(`/api/schemes?${qs.toString()}`);
+    const res = await fetchWithRetry(`/api/schemes?${qs.toString()}`, undefined, {
+      maxRetries: 2,
+      fallbackMessage: 'Failed to load government schemes. Please check your connection and retry.',
+    });
     if (!res.ok) throw new Error('Failed to load government schemes');
     const data = await res.json();
     const rows = data.schemes as Scheme[];
@@ -99,7 +151,10 @@ export async function fetchSchemeBySlugOrId(idOrSlug: string): Promise<Scheme> {
   if (cached && cached.expiresAt > Date.now()) {
     return cached.data;
   }
-  const res = await fetch(`/api/schemes/${encodeURIComponent(idOrSlug)}`);
+  const res = await fetchWithRetry(`/api/schemes/${encodeURIComponent(idOrSlug)}`, undefined, {
+    maxRetries: 2,
+    fallbackMessage: 'Unable to load scheme details right now. Please try again.',
+  });
   if (!res.ok) throw new Error('Scheme not found');
   const data = await res.json();
   const scheme = data.scheme as Scheme;
@@ -131,11 +186,18 @@ export async function checkEligibility(
   },
   token?: string | null
 ): Promise<EligibilityResult[]> {
-  const res = await fetch('/api/eligibility/check', {
-    method: 'POST',
-    headers: authHeaders(token),
-    body: JSON.stringify(payload),
-  });
+  const res = await fetchWithRetry(
+    '/api/eligibility/check',
+    {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify(payload),
+    },
+    {
+      maxRetries: 1,
+      fallbackMessage: 'Unable to reach eligibility service. Please try again.',
+    }
+  );
   if (!res.ok) throw new Error('Failed to evaluate eligibility');
   const data = await res.json();
   return data.results;
@@ -150,9 +212,17 @@ export async function fetchDashboard(
   recommendations: RecommendationItem[];
 }> {
   const qs = lang ? `?lang=${encodeURIComponent(lang)}` : '';
-  const res = await fetch(`/api/dashboard${qs}`, {
-    headers: authHeaders(token),
-  });
+  const res = await fetchWithRetry(
+    `/api/dashboard${qs}`,
+    {
+      headers: authHeaders(token),
+      credentials: 'same-origin',
+    },
+    {
+      maxRetries: 2,
+      fallbackMessage: 'Unable to load dashboard right now. Please check your connection.',
+    }
+  );
   if (!res.ok) throw new Error('Failed to load dashboard');
   return res.json();
 }
@@ -161,12 +231,20 @@ export async function updateFarmerProfile(
   profile: Partial<FarmerProfile> & { fullName: string; mobileNumber?: string },
   token: string
 ): Promise<{ profile: FarmerProfile; isNewProfile: boolean }> {
-  const res = await fetch('/api/profile', {
-    method: 'PUT',
-    headers: authHeaders(token),
-    body: JSON.stringify(profile),
-  });
-  const data = await res.json();
+  const res = await fetchWithRetry(
+    '/api/profile',
+    {
+      method: 'PUT',
+      headers: authHeaders(token),
+      credentials: 'same-origin',
+      body: JSON.stringify(profile),
+    },
+    {
+      maxRetries: 1,
+      fallbackMessage: 'Unable to save profile right now. Please try again.',
+    }
+  );
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Failed to update profile');
   return {
     profile: data.profile,
@@ -198,7 +276,14 @@ export async function fetchAgricultureItems(section = 'all'): Promise<Agricultur
   }
 
   const reqPromise = (async () => {
-    const res = await fetch(`/api/agriculture?section=${encodeURIComponent(section)}`);
+    const res = await fetchWithRetry(
+      `/api/agriculture?section=${encodeURIComponent(section)}`,
+      undefined,
+      {
+        maxRetries: 2,
+        fallbackMessage: 'Failed to load agriculture information. Please try again.',
+      }
+    );
     if (!res.ok) throw new Error('Failed to load agriculture information');
     const data = await res.json();
     const rows = (data.items || []) as AgricultureItem[];
@@ -315,6 +400,9 @@ async function fetchJsonWithRetry<T>(
         continue;
       }
     }
+  }
+  if (isTransientNetworkError(lastErr)) {
+    throw new Error('Network error while contacting service. Please check your connection and try again.');
   }
   throw lastErr instanceof Error ? lastErr : new Error('Network error while contacting map service.');
 }
@@ -475,11 +563,18 @@ export async function createVerifiedAgriService(
   },
   token: string
 ): Promise<void> {
-  const res = await fetch('/api/maps/verified-services', {
-    method: 'POST',
-    headers: authHeaders(token),
-    body: JSON.stringify(payload),
-  });
+  const res = await fetchWithRetry(
+    '/api/maps/verified-services',
+    {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify(payload),
+    },
+    {
+      maxRetries: 1,
+      fallbackMessage: 'Unable to save verified agricultural service right now.',
+    }
+  );
   const data = (await res.json().catch(() => ({}))) as { error?: string };
   if (!res.ok) {
     throw new Error(data.error || 'Unable to save verified agricultural service.');
@@ -528,12 +623,19 @@ export async function sendContactMessage(payload: {
   subject: string;
   message: string;
 }): Promise<{ message: string }> {
-  const res = await fetch('/api/contact', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
+  const res = await fetchWithRetry(
+    '/api/contact',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    {
+      maxRetries: 1,
+      fallbackMessage: 'Unable to send message right now. Please try again.',
+    }
+  );
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Failed to send message');
   return data;
 }
@@ -542,22 +644,37 @@ export async function fetchChatHistory(
   sessionKey: string,
   token?: string | null
 ): Promise<ChatMessageItem[]> {
-  const res = await fetch(`/api/chatbot/history?sessionKey=${encodeURIComponent(sessionKey)}`, {
-    headers: authHeaders(token),
-  });
-  if (!res.ok) return [];
-  const data = await res.json();
-  return data.messages || [];
+  try {
+    const res = await fetchWithRetry(
+      `/api/chatbot/history?sessionKey=${encodeURIComponent(sessionKey)}`,
+      {
+        headers: authHeaders(token),
+      },
+      { maxRetries: 1 }
+    );
+    if (!res.ok) return [];
+    const data = await res.json().catch(() => ({}));
+    return data.messages || [];
+  } catch {
+    return [];
+  }
 }
 
 export async function clearChatHistory(
   sessionKey: string,
   token?: string | null
 ): Promise<void> {
-  const res = await fetch(`/api/chatbot/history?sessionKey=${encodeURIComponent(sessionKey)}`, {
-    method: 'DELETE',
-    headers: authHeaders(token),
-  });
+  const res = await fetchWithRetry(
+    `/api/chatbot/history?sessionKey=${encodeURIComponent(sessionKey)}`,
+    {
+      method: 'DELETE',
+      headers: authHeaders(token),
+    },
+    {
+      maxRetries: 1,
+      fallbackMessage: 'Failed to clear conversation history right now.',
+    }
+  );
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     throw new Error(data.error || 'Failed to clear conversation history.');
@@ -568,12 +685,19 @@ export async function sendChatMessage(
   payload: { message: string; language: string; sessionKey: string },
   token?: string | null
 ): Promise<{ reply: string; links: AssistantNavLink[] }> {
-  const res = await fetch('/api/chatbot/message', {
-    method: 'POST',
-    headers: authHeaders(token),
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
+  const res = await fetchWithRetry(
+    '/api/chatbot/message',
+    {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify(payload),
+    },
+    {
+      maxRetries: 1,
+      fallbackMessage: 'Unable to reach assistant right now. Please try again.',
+    }
+  );
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Failed to get response');
   return {
     reply: data.reply,
@@ -585,12 +709,19 @@ export async function transcribeVoiceAudio(
   payload: { audioBase64: string; mimeType: string; language: string },
   token?: string | null
 ): Promise<string> {
-  const res = await fetch('/api/chatbot/transcribe', {
-    method: 'POST',
-    headers: authHeaders(token),
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
+  const res = await fetchWithRetry(
+    '/api/chatbot/transcribe',
+    {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify(payload),
+    },
+    {
+      maxRetries: 1,
+      fallbackMessage: 'Unable to transcribe voice audio right now.',
+    }
+  );
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Failed to transcribe voice audio');
   return data.transcript || '';
 }
@@ -599,16 +730,24 @@ export async function refineVoiceTranscript(
   payload: { transcript: string; language: string },
   token?: string | null
 ): Promise<string> {
-  const res = await fetch('/api/chatbot/refine-transcript', {
-    method: 'POST',
-    headers: authHeaders(token),
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) return payload.transcript;
-  const data = await res.json();
-  return typeof data.transcript === 'string' && data.transcript.trim()
-    ? data.transcript.trim()
-    : payload.transcript;
+  try {
+    const res = await fetchWithRetry(
+      '/api/chatbot/refine-transcript',
+      {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify(payload),
+      },
+      { maxRetries: 1 }
+    );
+    if (!res.ok) return payload.transcript;
+    const data = await res.json().catch(() => ({}));
+    return typeof data.transcript === 'string' && data.transcript.trim()
+      ? data.transcript.trim()
+      : payload.transcript;
+  } catch {
+    return payload.transcript;
+  }
 }
 
 export async function searchWebsite(
@@ -617,7 +756,10 @@ export async function searchWebsite(
 ): Promise<WebsiteSearchResults> {
   const qs = new URLSearchParams({ q: query });
   if (lang) qs.set('lang', lang);
-  const res = await fetch(`/api/search?${qs.toString()}`);
+  const res = await fetchWithRetry(`/api/search?${qs.toString()}`, undefined, {
+    maxRetries: 1,
+    fallbackMessage: 'Search unavailable right now. Please try again.',
+  });
   if (!res.ok) throw new Error('Search failed');
   return res.json();
 }
@@ -646,8 +788,10 @@ export async function fetchDynamicTranslationBundle(
 
   const p = (async () => {
     try {
-      const res = await fetch(
-        `/api/translations/bundle?lang=${encodeURIComponent(targetLanguage)}`
+      const res = await fetchWithRetry(
+        `/api/translations/bundle?lang=${encodeURIComponent(targetLanguage)}`,
+        undefined,
+        { maxRetries: 1 }
       );
       if (!res.ok) return {};
       const data = (await res.json().catch(() => ({}))) as {
@@ -720,10 +864,17 @@ function notificationHeaders(token?: string | null): Record<string, string> {
 export async function fetchNotifications(
   token?: string | null
 ): Promise<{ notifications: SchemeNotificationItem[]; unreadCount: number }> {
-  const res = await fetch('/api/notifications', {
-    credentials: 'same-origin',
-    headers: notificationHeaders(token),
-  });
+  const res = await fetchWithRetry(
+    '/api/notifications',
+    {
+      credentials: 'same-origin',
+      headers: notificationHeaders(token),
+    },
+    {
+      maxRetries: 2,
+      fallbackMessage: 'Failed to load scheme notifications',
+    }
+  );
   if (!res.ok) {
     throw new Error('Failed to load scheme notifications');
   }
@@ -741,24 +892,38 @@ export async function markNotificationAsRead(
   eventKey: string,
   token?: string | null
 ): Promise<void> {
-  const res = await fetch(`/api/notifications/${encodeURIComponent(eventKey)}/read`, {
-    method: 'PATCH',
-    credentials: 'same-origin',
-    keepalive: true,
-    headers: notificationHeaders(token),
-  });
+  const res = await fetchWithRetry(
+    `/api/notifications/${encodeURIComponent(eventKey)}/read`,
+    {
+      method: 'PATCH',
+      credentials: 'same-origin',
+      keepalive: true,
+      headers: notificationHeaders(token),
+    },
+    {
+      maxRetries: 1,
+      fallbackMessage: 'Failed to mark notification as read',
+    }
+  );
   if (!res.ok) {
     throw new Error('Failed to mark notification as read');
   }
 }
 
 export async function markAllNotificationsAsRead(token?: string | null): Promise<void> {
-  const res = await fetch('/api/notifications/read-all', {
-    method: 'POST',
-    credentials: 'same-origin',
-    keepalive: true,
-    headers: notificationHeaders(token),
-  });
+  const res = await fetchWithRetry(
+    '/api/notifications/read-all',
+    {
+      method: 'POST',
+      credentials: 'same-origin',
+      keepalive: true,
+      headers: notificationHeaders(token),
+    },
+    {
+      maxRetries: 1,
+      fallbackMessage: 'Failed to mark all notifications as read',
+    }
+  );
   if (!res.ok) {
     throw new Error('Failed to mark all notifications as read');
   }
@@ -768,24 +933,38 @@ export async function dismissNotificationApi(
   eventKey: string,
   token?: string | null
 ): Promise<void> {
-  const res = await fetch(`/api/notifications/${encodeURIComponent(eventKey)}`, {
-    method: 'DELETE',
-    credentials: 'same-origin',
-    keepalive: true,
-    headers: notificationHeaders(token),
-  });
+  const res = await fetchWithRetry(
+    `/api/notifications/${encodeURIComponent(eventKey)}`,
+    {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      keepalive: true,
+      headers: notificationHeaders(token),
+    },
+    {
+      maxRetries: 1,
+      fallbackMessage: 'Failed to dismiss notification',
+    }
+  );
   if (!res.ok) {
     throw new Error('Failed to dismiss notification');
   }
 }
 
 export async function clearAllNotificationsApi(token?: string | null): Promise<void> {
-  const res = await fetch('/api/notifications', {
-    method: 'DELETE',
-    credentials: 'same-origin',
-    keepalive: true,
-    headers: notificationHeaders(token),
-  });
+  const res = await fetchWithRetry(
+    '/api/notifications',
+    {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      keepalive: true,
+      headers: notificationHeaders(token),
+    },
+    {
+      maxRetries: 1,
+      fallbackMessage: 'Failed to clear notifications',
+    }
+  );
   if (!res.ok) {
     throw new Error('Failed to clear notifications');
   }
@@ -793,10 +972,14 @@ export async function clearAllNotificationsApi(token?: string | null): Promise<v
 
 export async function fetchVapidPublicKey(): Promise<string | null> {
   try {
-    const res = await fetch('/api/notifications/vapid-public-key', {
-      cache: 'no-store',
-      credentials: 'same-origin',
-    });
+    const res = await fetchWithRetry(
+      '/api/notifications/vapid-public-key',
+      {
+        cache: 'no-store',
+        credentials: 'same-origin',
+      },
+      { maxRetries: 1 }
+    );
     if (!res.ok) return null;
     const data = (await res.json()) as { configured?: boolean; publicKey?: string | null };
     return data.configured && typeof data.publicKey === 'string' && data.publicKey.trim()
@@ -811,15 +994,22 @@ export async function subscribeWebPushApi(
   subscription: PushSubscriptionJSON,
   token?: string | null
 ): Promise<void> {
-  const res = await fetch('/api/notifications/push/subscribe', {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: {
-      ...notificationHeaders(token),
-      'Content-Type': 'application/json',
+  const res = await fetchWithRetry(
+    '/api/notifications/push/subscribe',
+    {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        ...notificationHeaders(token),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ subscription }),
     },
-    body: JSON.stringify({ subscription }),
-  });
+    {
+      maxRetries: 1,
+      fallbackMessage: 'Failed to register push subscription',
+    }
+  );
   if (!res.ok) {
     throw new Error('Failed to register push subscription');
   }
@@ -837,6 +1027,6 @@ export async function unsubscribeWebPushApi(
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ endpoint }),
-  });
+  }).catch(() => {});
 }
 

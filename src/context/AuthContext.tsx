@@ -77,7 +77,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const lastSyncedTokenRef = useRef<string | null>(null);
   const inFlightSyncRef = useRef<{ token: string; promise: Promise<AuthUser | null> } | null>(null);
 
-  const isTransientNetworkError = (err: unknown): boolean => {
+  const isTransientNetworkError = useCallback((err: unknown): boolean => {
     if (err instanceof TypeError) return true;
     const msg = err instanceof Error ? err.message.toLowerCase() : String(err || '').toLowerCase();
     return (
@@ -87,21 +87,68 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       msg.includes('load failed') ||
       msg.includes('aborted')
     );
-  };
-
-  const syncWithBackend = useCallback(async (authToken: string) => {
-    const res = await fetch('/api/profile', {
-      headers: { Authorization: `Bearer ${authToken}` },
-      credentials: 'same-origin',
-    });
-    if (!res.ok) {
-      throw new Error('Session invalid');
-    }
-    const data = await res.json();
-    lastSyncedTokenRef.current = authToken;
-    setUser(data.user);
-    setProfile(data.profile ?? null);
   }, []);
+
+  const fetchAuthWithRetry = useCallback(
+    async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+      maxRetries = 2
+    ): Promise<Response> => {
+      const method = (init?.method || 'GET').toUpperCase();
+      const isSafeRead = method === 'GET' || method === 'HEAD';
+      let lastErr: unknown;
+
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          const res = await fetch(input, init);
+          if (isSafeRead && res.status >= 502 && res.status <= 504 && attempt < maxRetries) {
+            await new Promise((r) => window.setTimeout(r, 400 * (attempt + 1)));
+            continue;
+          }
+          return res;
+        } catch (err) {
+          lastErr = err;
+          if (isTransientNetworkError(err) && attempt < maxRetries) {
+            await new Promise((r) => window.setTimeout(r, 400 * (attempt + 1)));
+            continue;
+          }
+          break;
+        }
+      }
+
+      if (isTransientNetworkError(lastErr)) {
+        throw new Error(
+          'Unable to reach authentication server. Please check your connection and try again.'
+        );
+      }
+      throw lastErr instanceof Error
+        ? lastErr
+        : new Error('Authentication request failed. Please try again.');
+    },
+    [isTransientNetworkError]
+  );
+
+  const syncWithBackend = useCallback(
+    async (authToken: string) => {
+      const res = await fetchAuthWithRetry(
+        '/api/profile',
+        {
+          headers: { Authorization: `Bearer ${authToken}` },
+          credentials: 'same-origin',
+        },
+        2
+      );
+      if (!res.ok) {
+        throw new Error('Session invalid');
+      }
+      const data = await res.json();
+      lastSyncedTokenRef.current = authToken;
+      setUser(data.user);
+      setProfile(data.profile ?? null);
+    },
+    [fetchAuthWithRetry]
+  );
 
   const syncSupabaseSession = useCallback(
     async (accessToken: string, refreshToken?: string | null): Promise<AuthUser | null> => {
@@ -163,10 +210,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const restoreCookieSession = useCallback(async (): Promise<boolean> => {
     try {
-      const res = await fetch('/api/auth/session', {
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
-        credentials: 'same-origin',
-      });
+      const res = await fetchAuthWithRetry(
+        '/api/auth/session',
+        {
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+          credentials: 'same-origin',
+        },
+        1
+      );
       if (!res.ok) {
         return false;
       }
@@ -193,7 +244,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch {
       return false;
     }
-  }, []);
+  }, [fetchAuthWithRetry]);
 
   useEffect(() => {
     let active = true;
@@ -203,12 +254,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         const sb = await getSupabaseClient();
         if (sb && active) {
-          const { data: sessionData } = await sb.auth.getSession();
-          if (sessionData.session?.access_token && active) {
-            await syncSupabaseSession(
-              sessionData.session.access_token,
-              sessionData.session.refresh_token
-            ).catch(async () => {
+          let sessionAccessToken: string | undefined;
+          let sessionRefreshToken: string | undefined;
+          try {
+            const { data: sessionData } = await sb.auth.getSession();
+            sessionAccessToken = sessionData.session?.access_token;
+            sessionRefreshToken = sessionData.session?.refresh_token;
+          } catch (sessionErr) {
+            console.warn('Supabase getSession transient error:', sessionErr);
+          }
+
+          if (sessionAccessToken && active) {
+            await syncSupabaseSession(sessionAccessToken, sessionRefreshToken).catch(async () => {
               const restored = await restoreCookieSession();
               if (!restored && active) {
                 lastSyncedTokenRef.current = null;
@@ -267,7 +324,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
         }
       } catch (err) {
-        console.error('Auth initialization error:', err);
+        if (isTransientNetworkError(err)) {
+          console.warn('Auth initialization paused due to transient network error.');
+        } else {
+          console.error('Auth initialization error:', err);
+        }
         if (active) {
           setToken(null);
           setUser(null);
@@ -282,7 +343,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       active = false;
       subscription?.unsubscribe();
     };
-  }, [restoreCookieSession, syncSupabaseSession]);
+  }, [isTransientNetworkError, restoreCookieSession, syncSupabaseSession]);
 
   const loginWithGoogle = async (redirectTo?: string) => {
     const safeNext = getSafeRedirect(redirectTo);
@@ -456,16 +517,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const loginWithEmail = async (email: string, password: string) => {
     const trimmedEmail = email.trim();
-    const res = await fetch('/api/login', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'X-Requested-With': 'XMLHttpRequest',
+    const res = await fetchAuthWithRetry(
+      '/api/login',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        credentials: 'same-origin',
+        body: JSON.stringify({ email: trimmedEmail, password }),
       },
-      credentials: 'same-origin',
-      body: JSON.stringify({ email: trimmedEmail, password }),
-    });
+      1
+    );
     const rawText = await res.text().catch(() => '');
     let data: Record<string, any> = {};
     let parsedJson = false;
@@ -536,21 +601,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     password: string;
     confirmPassword: string;
   }): Promise<RegisterResult> => {
-    const res = await fetch('/api/register', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'X-Requested-With': 'XMLHttpRequest',
+    const res = await fetchAuthWithRetry(
+      '/api/register',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          ...payload,
+          fullName: payload.fullName.trim(),
+          email: payload.email.trim(),
+          mobileNumber: payload.mobileNumber.trim(),
+        }),
       },
-      credentials: 'same-origin',
-      body: JSON.stringify({
-        ...payload,
-        fullName: payload.fullName.trim(),
-        email: payload.email.trim(),
-        mobileNumber: payload.mobileNumber.trim(),
-      }),
-    });
+      1
+    );
     const rawText = await res.text().catch(() => '');
     let data: Record<string, any> = {};
     try {
@@ -594,16 +663,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const requestPasswordReset = async (email: string): Promise<string> => {
-    const res = await fetch('/api/forgot-password', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'X-Requested-With': 'XMLHttpRequest',
+    const res = await fetchAuthWithRetry(
+      '/api/forgot-password',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        credentials: 'same-origin',
+        body: JSON.stringify({ email: email.trim() }),
       },
-      credentials: 'same-origin',
-      body: JSON.stringify({ email: email.trim() }),
-    });
+      1
+    );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.error || 'Unable to send password reset email.');
@@ -645,16 +718,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const refreshProfile = async () => {
     let activeToken = token;
-    const sb = await getSupabaseClient();
-    if (sb) {
-      const { data } = await sb.auth.getSession();
-      if (data.session?.access_token) {
-        activeToken = data.session.access_token;
-        setToken(activeToken);
+    try {
+      const sb = await getSupabaseClient();
+      if (sb) {
+        const { data } = await sb.auth.getSession();
+        if (data.session?.access_token) {
+          activeToken = data.session.access_token;
+          setToken(activeToken);
+        }
       }
+      if (!activeToken) return;
+      await syncWithBackend(activeToken);
+    } catch (err) {
+      if (isTransientNetworkError(err)) {
+        console.warn('Profile refresh skipped due to transient network error.');
+        return;
+      }
+      throw err;
     }
-    if (!activeToken) return;
-    await syncWithBackend(activeToken);
   };
 
   return (

@@ -310,7 +310,10 @@
     "requiredDocuments": "आवश्यक दस्तावेज",
     "applicationProcedure": "आवेदन प्रक्रिया",
     "departmentLabel": "लागू करने वाला विभाग:",
-    "officialReference": "आधिकारिक संदर्भ वेबसाइट"
+    "officialReference": "आधिकारिक संदर्भ वेबसाइट",
+    "applicationPortalUnavailable": "आधिकारिक आवेदन पोर्टल नीतोक् बनुक्आ",
+    "officialSchemeInfo": "आधिकारिक योजना जानकारी / अधिसूचना",
+    "officialSchemeInfoShort": "आधिकारिक योजना जानकारी"
   },
   "eligibility": {
     "title": "सरकारी योजना पात्रता जांचकर्ता",

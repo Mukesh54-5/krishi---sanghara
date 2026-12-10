@@ -310,7 +310,10 @@
     "requiredDocuments": "అవసరమైన పత్రాలు",
     "applicationProcedure": "దరఖాస్తు విధానం",
     "departmentLabel": "అమలు చేసే విభాగం:",
-    "officialReference": "అధికారిక రిఫరెన్స్ వెబ్‌సైట్"
+    "officialReference": "అధికారిక రిఫరెన్స్ వెబ్‌సైట్",
+    "applicationPortalUnavailable": "అధికారిక దరఖాస్తు పోర్టల్ ప్రస్తుతం అందుబాటులో లేదు",
+    "officialSchemeInfo": "అధికారిక పథకం సమాచారం / నోటిఫికేషన్",
+    "officialSchemeInfoShort": "అధికారిక పథక సమాచారం"
   },
   "eligibility": {
     "title": "ప్రభుత్వ పథకం అర్హత తనిఖీ",

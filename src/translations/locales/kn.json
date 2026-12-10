@@ -310,7 +310,10 @@
     "requiredDocuments": "ಅಗತ್ಯವಿರುವ ದಾಖಲೆಗಳು",
     "applicationProcedure": "ಅರ್ಜಿ ಸಲ್ಲಿಸುವ ವಿಧಾನ",
     "departmentLabel": "ಅನುಷ್ಠಾನ ಇಲಾಖೆ:",
-    "officialReference": "ಅಧಿಕೃತ ಉಲ್ಲೇಖ ವೆಬ್‌ಸೈಟ್"
+    "officialReference": "ಅಧಿಕೃತ ಉಲ್ಲೇಖ ವೆಬ್‌ಸೈಟ್",
+    "applicationPortalUnavailable": "ಅಧಿಕೃತ ಅರ್ಜಿ ಪೋರ್ಟಲ್ ಪ್ರಸ್ತುತ ಲಭ್ಯವಿಲ್ಲ",
+    "officialSchemeInfo": "ಅಧಿಕೃತ ಯೋಜನೆ ಮಾಹಿತಿ / ಅಧಿಸೂಚನೆ",
+    "officialSchemeInfoShort": "ಅಧಿಕೃತ ಯೋಜನೆ ಮಾಹಿತಿ"
   },
   "eligibility": {
     "title": "ಸರ್ಕಾರಿ ಯೋಜನೆ ಅರ್ಹತೆ ಪರಿಶೀಲನೆ",

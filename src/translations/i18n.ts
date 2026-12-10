@@ -78,13 +78,17 @@ export async function ensureLanguageLoaded(raw?: string): Promise<SupportedPorta
     return 'en';
   }
 
+  let loadSucceeded = false;
   const loadPromise = (async () => {
     try {
       const mod = await loader();
       const bundle = mod?.default ?? mod;
       if (bundle && typeof bundle === 'object') {
         i18n.addResourceBundle(normalized, 'translation', bundle, true, true);
+        loadSucceeded = true;
       }
+    } catch {
+      // Fall back to already loaded or English bundle on transient chunk fetch failure
     } finally {
       pendingLocaleLoads.delete(normalized);
     }
@@ -92,7 +96,7 @@ export async function ensureLanguageLoaded(raw?: string): Promise<SupportedPorta
 
   pendingLocaleLoads.set(normalized, loadPromise);
   await loadPromise;
-  return normalized;
+  return loadSucceeded || i18n.hasResourceBundle(normalized, 'translation') ? normalized : 'en';
 }
 
 export function preloadAllLocaleBundles(): void {

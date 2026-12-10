@@ -59,6 +59,7 @@ export const DashboardPage: React.FC = () => {
   const [recommendations, setRecommendations] = useState<RecommendationItem[]>([]);
   const [recentlyViewed, setRecentlyViewed] = useState<Scheme[]>([]);
   const [loadingDash, setLoadingDash] = useState(true);
+  const [dashError, setDashError] = useState<string | null>(null);
 
   // Profile Form State
   const [fullName, setFullName] = useState('');
@@ -83,10 +84,14 @@ export const DashboardPage: React.FC = () => {
       if (!silent && !hasLoadedDashRef.current) {
         setLoadingDash(true);
       }
+      if (!silent) {
+        setDashError(null);
+      }
       try {
         const data = await fetchDashboard(authToken, currentLang);
         setRecommendations(data.recommendations || []);
         setRecentlyViewed(data.recentlyViewed || []);
+        setDashError(null);
         if (data.profile) {
           setProfileState(data.profile);
           if (!silent || !hasLoadedDashRef.current) {
@@ -104,6 +109,12 @@ export const DashboardPage: React.FC = () => {
           }
         }
         hasLoadedDashRef.current = true;
+      } catch (err) {
+        if (!silent) {
+          setDashError(
+            err instanceof Error ? err.message : 'Unable to load dashboard right now.'
+          );
+        }
       } finally {
         setLoadingDash(false);
       }
@@ -295,6 +306,20 @@ export const DashboardPage: React.FC = () => {
 
         {/* Main Content */}
         <div className="lg:col-span-9 min-w-0 space-y-6">
+          {dashError && (
+            <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-xs sm:text-sm font-medium">
+                <TranslatedText text={dashError} />
+              </p>
+              <button
+                type="button"
+                onClick={() => void loadData(token, false)}
+                className="self-start sm:self-center px-3.5 py-1.5 bg-red-700 hover:bg-red-800 text-white text-xs font-semibold rounded shrink-0"
+              >
+                <TranslatedText text="Retry" />
+              </button>
+            </div>
+          )}
           {tab === 'overview' && (
             <>
               <div className="bg-white border border-[#E5E7EB] rounded-xl p-4 sm:p-6">

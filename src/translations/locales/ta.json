@@ -310,7 +310,10 @@
     "requiredDocuments": "தேவையான ஆவணங்கள்",
     "applicationProcedure": "விண்ணப்பிக்கும் முறை",
     "departmentLabel": "செயல்படுத்தும் துறை:",
-    "officialReference": "அதிகாரப்பூர்வ குறிப்பு இணையதளம்"
+    "officialReference": "அதிகாரப்பூர்வ குறிப்பு இணையதளம்",
+    "applicationPortalUnavailable": "அதிகாரப்பூர்வ விண்ணப்ப இணையதளம் தற்போது கிடைக்கவில்லை",
+    "officialSchemeInfo": "அதிகாரப்பூர்வ திட்டத் தகவல் / அறிவிப்பு",
+    "officialSchemeInfoShort": "அதிகாரப்பூர்வ திட்டத் தகவல்"
   },
   "eligibility": {
     "title": "அரசுத் திட்டத் தகுதி சரிபார்ப்பான்",

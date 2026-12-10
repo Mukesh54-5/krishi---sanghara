@@ -310,7 +310,10 @@
     "requiredDocuments": "ਲੋੜੀਂਦੇ ਦਸਤਾਵੇਜ਼",
     "applicationProcedure": "ਅਰਜ਼ੀ ਪ੍ਰਕਿਰਿਆ",
     "departmentLabel": "ਲਾਗੂ ਕਰਨ ਵਾਲਾ ਵਿਭਾਗ:",
-    "officialReference": "ਅਧਿਕਾਰਤ ਹਵਾਲਾ ਵੈੱਬਸਾਈਟ"
+    "officialReference": "ਅਧਿਕਾਰਤ ਹਵਾਲਾ ਵੈੱਬਸਾਈਟ",
+    "applicationPortalUnavailable": "ਅਧਿਕਾਰਤ ਅਰਜ਼ੀ ਪੋਰਟਲ ਫ਼ਿਲਹਾਲ ਉਪਲਬਧ ਨਹੀਂ ਹੈ",
+    "officialSchemeInfo": "ਅਧਿਕਾਰਤ ਯੋਜਨਾ ਜਾਣਕਾਰੀ / ਨੋਟੀਫਿਕੇਸ਼ਨ",
+    "officialSchemeInfoShort": "ਅਧਿਕਾਰਤ ਯੋਜਨਾ ਜਾਣਕਾਰੀ"
   },
   "eligibility": {
     "title": "ਸਰਕਾਰੀ ਯੋਜਨਾ ਯੋਗਤਾ ਚੈੱਕਰ",

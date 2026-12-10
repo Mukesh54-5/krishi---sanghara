@@ -310,7 +310,10 @@
     "requiredDocuments": "आवश्यकानि दस्तावेजानि",
     "applicationProcedure": "आवेदन प्रक्रिया",
     "departmentLabel": "कार्यान्वयनविभागः:",
-    "officialReference": "आधिकारिकसन्दर्भसङ्केतस्थलम्"
+    "officialReference": "आधिकारिकसन्दर्भसङ्केतस्थलम्",
+    "applicationPortalUnavailable": "आधिकारिकं आवेदनपोर्टलं साम्प्रतं नोपलभ्यते",
+    "officialSchemeInfo": "आधिकारिकयोजनासूचना / अधिसूचना",
+    "officialSchemeInfoShort": "आधिकारिकयोजनासूचना"
   },
   "eligibility": {
     "title": "सरकारी योजना पात्रता परीक्षकः",

@@ -310,7 +310,10 @@
     "requiredDocuments": "ज़रूरी दस्तावेज़",
     "applicationProcedure": "आवेदन का तरीका",
     "departmentLabel": "अमल करन वोल विभाग:",
-    "officialReference": "आधिकारिक हवाला वेबसाइट"
+    "officialReference": "आधिकारिक हवाला वेबसाइट",
+    "applicationPortalUnavailable": "आधिकारिक आवेदन पोर्टल इस समय उपलब्ध नहीं है",
+    "officialSchemeInfo": "आधिकारिक योजना जानकारी / अधिसूचना",
+    "officialSchemeInfoShort": "आधिकारिक योजना जानकारी"
   },
   "eligibility": {
     "title": "सरकारी स्कीम अहिलियत जांचकर्ता",

@@ -310,7 +310,10 @@
     "requiredDocuments": "गोनां कागोजफोर",
     "applicationProcedure": "नाजानायनि राहा",
     "departmentLabel": "उफ्रा जानाय बिभाग:",
-    "officialReference": "आधिकारिक रिफारेन्स वेबसाइट"
+    "officialReference": "आधिकारिक रिफारेन्स वेबसाइट",
+    "applicationPortalUnavailable": "ओफिसियेल भेदन पोर्टल दा मोना",
+    "officialSchemeInfo": "आधिकारिक बिथांखि खौरां / फोसावनाय",
+    "officialSchemeInfoShort": "आधिकारिक बिथांखि खौरां"
   },
   "eligibility": {
     "title": "सरकारनि बिथांखि मेहेरगोनांथि जाचायग्रा",

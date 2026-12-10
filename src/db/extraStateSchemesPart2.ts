@@ -121,10 +121,11 @@ export const EXTRA_STATE_SCHEMES_PART2: SeedScheme[] = [
       farmerCategories: ['Marginal (< 1 ha)', 'Small (1-2 ha)', 'Semi-Medium (2-4 ha)', 'Medium (4-10 ha)'],
       department: 'Department of Fisheries, Government of Meghalaya',
       status: 'Active',
-      referenceUrl: 'https://meghalaya.gov.in/',
+      referenceUrl: 'https://megfarmer.gov.in/',
+      applicationPortalUnavailable: true,
       notes: [
         'Site slope, soil clay retention, and perennial water availability are inspected by Fishery Officers prior to sanction.',
-        'Covers carp polyculture, trout units (higher altitudes), and composite fish farming.',
+        'Official online application portal is currently unavailable; applications for MSAM 2.0 are submitted offline at the District Fishery Officer or Block Office.',
       ],
     },
     requiredDocuments: [
@@ -134,13 +135,13 @@ export const EXTRA_STATE_SCHEMES_PART2: SeedScheme[] = [
       'Fisheries Officer Technical Feasibility Report',
     ],
     applicationProcedure: [
-      'Visit megfisheries.gov.in or contact your District Fishery Officer / Block Office.',
-      'Submit the MSAM pond/hatchery application along with land NOC and bank details.',
+      'Check official MSAM 2.0 scheme details at eastgarohills.gov.in/departments/fishery/ and contact your District Fishery Officer / Block Office.',
+      'Submit the MSAM 2.0 pond or hatchery application offline along with land NOC and bank details.',
       'Excavate/construct the pond post technical sanction to receive phased subsidy transfers.',
     ],
-    officialUrl: 'https://megfisheries.gov.in/',
+    officialUrl: 'https://eastgarohills.gov.in/departments/fishery/',
     logoUrl: '/src/assets/images/schemes/meghalaya-state-aquaculture-mission.png',
-    lastVerifiedDate: '2026-10-15',
+    lastVerifiedDate: '2026-12-10',
     isPopular: false,
   },
   {
@@ -1210,10 +1211,11 @@ export const EXTRA_STATE_SCHEMES_PART2: SeedScheme[] = [
       farmerCategories: ['Marginal (< 1 ha)', 'Small (1-2 ha)', 'Semi-Medium (2-4 ha)', 'Medium (4-10 ha)'],
       department: 'Department of Horticulture & Food Processing, Uttarakhand',
       status: 'Active',
-      referenceUrl: 'https://agriculture.uk.gov.in/',
+      referenceUrl: 'https://www.myscheme.gov.in/schemes/vdaps',
+      applicationPortalUnavailable: true,
       notes: [
         'Applies to districts/blocks at 1,500–2,800m elevation suitable for high-density apple cultivation.',
-        'Planting material is supplied strictly from accredited nurseries approved by the Horticulture Department.',
+        'Official online application portal is currently unavailable; applications are submitted offline through the District Horticulture Officer (DHO) or Horticulture Mobile Team Centre, with accredited nursery material approved by the Horticulture Department.',
       ],
     },
     requiredDocuments: [
@@ -1223,13 +1225,13 @@ export const EXTRA_STATE_SCHEMES_PART2: SeedScheme[] = [
       'Bank Passbook & Photograph',
     ],
     applicationProcedure: [
-      'Apply through horticulture.uk.gov.in or your District Horticulture Officer / Horticulture Mobile Team.',
+      'Review scheme norms at shm.uk.gov.in/dbt-scheme/ and apply offline through your District Horticulture Officer (DHO) or Horticulture Mobile Team Centre.',
       'Get orchard slope, soil, and altitude inspected for Ultra-High Density apple feasibility.',
       'Deposit 20% farmer contribution upon sanction; accredited nurseries supply plants and trellis inputs.',
     ],
-    officialUrl: 'https://horticulture.uk.gov.in/',
+    officialUrl: 'https://shm.uk.gov.in/dbt-scheme/',
     logoUrl: '/src/assets/images/schemes/uttarakhand-apple-mission.png',
-    lastVerifiedDate: '2026-10-15',
+    lastVerifiedDate: '2026-12-10',
     isPopular: false,
   },
 

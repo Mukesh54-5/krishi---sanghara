@@ -310,7 +310,10 @@
     "requiredDocuments": "প্ৰয়োজনীয় নথিপত্ৰ",
     "applicationProcedure": "আবেদন প্ৰক্ৰিয়া",
     "departmentLabel": "কাৰ্যকৰী কৰা বিভাগ:",
-    "officialReference": "চৰকাৰী ৰেফাৰেন্স ৱেবছাইট"
+    "officialReference": "চৰকাৰী ৰেফাৰেন্স ৱেবছাইট",
+    "applicationPortalUnavailable": "চৰকাৰী আৱেদন পৰ্টেল বৰ্তমান উপলব্ধ নহয়",
+    "officialSchemeInfo": "চৰকাৰী আঁচনিৰ তথ্য / অধিসূচনা",
+    "officialSchemeInfoShort": "চৰকাৰী আঁচনিৰ তথ্য"
   },
   "eligibility": {
     "title": "চৰকাৰী আঁচনিৰ যোগ্যতা পৰীক্ষক",

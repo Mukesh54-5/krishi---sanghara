@@ -311,7 +311,10 @@
     "requiredDocuments": "Required Documents",
     "applicationProcedure": "Application Procedure",
     "departmentLabel": "Implementing Department:",
-    "officialReference": "Official Reference Website"
+    "officialReference": "Official Reference Website",
+    "applicationPortalUnavailable": "Official Application Portal Currently Unavailable",
+    "officialSchemeInfo": "Official Scheme Information / Notification",
+    "officialSchemeInfoShort": "Official Scheme Info"
   },
   "eligibility": {
     "title": "Government Scheme Eligibility Checker",

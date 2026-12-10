@@ -310,7 +310,10 @@
     "requiredDocuments": "ଆବଶ୍ୟକୀୟ ନଥିପତ୍ର",
     "applicationProcedure": "ଆବେଦନ ପ୍ରକ୍ରିୟା",
     "departmentLabel": "କାର୍ଯ୍ୟକାରୀ ବିଭାଗ:",
-    "officialReference": "ଅଫିସିଆଲ୍ ରେଫରେନ୍ସ ୱେବସାଇଟ୍"
+    "officialReference": "ଅଫିସିଆଲ୍ ରେଫରେନ୍ସ ୱେବସାଇଟ୍",
+    "applicationPortalUnavailable": "ସରକାରୀ ଆବେଦନ ପୋର୍ଟାଲ ବର୍ତ୍ତମାନ ଉପଲବ୍ଧ ନାହିଁ",
+    "officialSchemeInfo": "ସରକାରୀ ଯୋଜନା ସୂଚନା / ବିଜ୍ଞପ୍ତି",
+    "officialSchemeInfoShort": "ସରକାରୀ ଯୋଜନା ସୂଚନା"
   },
   "eligibility": {
     "title": "ସରକାରୀ ଯୋଜନା ଯୋଗ୍ୟତା ଯାଞ୍ଚକାରୀ",

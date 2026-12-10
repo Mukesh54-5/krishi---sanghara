@@ -60,14 +60,45 @@ export const AdminDashboardPage: React.FC = () => {
   const [agriSubtitle, setAgriSubtitle] = useState('');
   const [agriSummary, setAgriSummary] = useState('');
 
+  const fetchAdminWithRetry = async (
+    input: RequestInfo | URL,
+    init?: RequestInit,
+    maxRetries = 1
+  ): Promise<Response> => {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        return await fetch(input, init);
+      } catch (err) {
+        lastErr = err;
+        const isNet =
+          err instanceof TypeError ||
+          (err instanceof Error && err.message.toLowerCase().includes('fetch'));
+        if (isNet && attempt < maxRetries) {
+          await new Promise((r) => window.setTimeout(r, 400 * (attempt + 1)));
+          continue;
+        }
+        if (isNet) {
+          throw new Error('Unable to connect to the server. Please check your connection and try again.');
+        }
+        throw err;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('Network request failed.');
+  };
+
   const loadAdmin = async (authToken: string) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/admin/overview', {
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
-      const data = await res.json();
+      const res = await fetchAdminWithRetry(
+        '/api/admin/overview',
+        {
+          headers: { Authorization: `Bearer ${authToken}` },
+        },
+        2
+      );
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || t('admin.loadOverviewError'));
       setFarmers(data.farmers || []);
       setSchemes(data.schemes || []);
@@ -82,7 +113,7 @@ export const AdminDashboardPage: React.FC = () => {
 
   useEffect(() => {
     if (token && user?.role === 'admin') {
-      loadAdmin(token);
+      void loadAdmin(token);
     }
   }, [token, user]);
 
@@ -144,7 +175,7 @@ export const AdminDashboardPage: React.FC = () => {
       const isEditing = editingSchemeId !== null;
       const url = isEditing ? `/api/admin/schemes/${editingSchemeId}` : '/api/admin/schemes';
       const method = isEditing ? 'PUT' : 'POST';
-      const res = await fetch(url, {
+      const res = await fetchAdminWithRetry(url, {
         method,
         headers: {
           'Content-Type': 'application/json',
@@ -162,7 +193,7 @@ export const AdminDashboardPage: React.FC = () => {
         }),
       });
       if (!res.ok) {
-        const d = await res.json();
+        const d = await res.json().catch(() => ({}));
         throw new Error(d.error || t('admin.addSchemeError'));
       }
       resetSchemeForm();
@@ -174,21 +205,31 @@ export const AdminDashboardPage: React.FC = () => {
   };
 
   const handleDeleteScheme = async (id: number) => {
-    await fetch(`/api/admin/schemes/${id}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (editingSchemeId === id) {
-      resetSchemeForm();
+    setError(null);
+    try {
+      const res = await fetchAdminWithRetry(`/api/admin/schemes/${id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.error || t('admin.loadDataError'));
+      }
+      if (editingSchemeId === id) {
+        resetSchemeForm();
+      }
+      invalidateSchemeCache();
+      await loadAdmin(token);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('admin.loadDataError'));
     }
-    invalidateSchemeCache();
-    await loadAdmin(token);
   };
 
   const handleAddAgri = async (e: React.FormEvent) => {
     e.preventDefault();
+    setError(null);
     try {
-      const res = await fetch('/api/admin/agriculture', {
+      const res = await fetchAdminWithRetry('/api/admin/agriculture', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -212,11 +253,20 @@ export const AdminDashboardPage: React.FC = () => {
   };
 
   const handleDeleteAgri = async (id: number) => {
-    await fetch(`/api/admin/agriculture/${id}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    await loadAdmin(token);
+    setError(null);
+    try {
+      const res = await fetchAdminWithRetry(`/api/admin/agriculture/${id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.error || t('admin.loadDataError'));
+      }
+      await loadAdmin(token);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('admin.loadDataError'));
+    }
   };
 
   return (

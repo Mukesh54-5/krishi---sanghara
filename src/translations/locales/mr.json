@@ -310,7 +310,10 @@
     "requiredDocuments": "आवश्यक कागदपत्रे",
     "applicationProcedure": "अर्ज प्रक्रिया",
     "departmentLabel": "अंमलबजावणी विभाग:",
-    "officialReference": "अधिकृत संदर्भ वेबसाइट"
+    "officialReference": "अधिकृत संदर्भ वेबसाइट",
+    "applicationPortalUnavailable": "अधिकृत अर्ज पोर्टल सध्या उपलब्ध नाही",
+    "officialSchemeInfo": "अधिकृत योजना माहिती / अधिसूचना",
+    "officialSchemeInfoShort": "अधिकृत योजना माहिती"
   },
   "eligibility": {
     "title": "सरकारी योजना पात्रता तपासक",

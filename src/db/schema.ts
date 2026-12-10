@@ -18,6 +18,7 @@ export interface EligibilityRulesJson {
   department?: string;
   status?: 'Active' | 'Discontinued' | 'Temporarily Closed';
   referenceUrl?: string;
+  applicationPortalUnavailable?: boolean;
   notes: string[];
 }
 

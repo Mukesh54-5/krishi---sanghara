@@ -310,7 +310,10 @@
     "requiredDocuments": "आवश्यक कागदपत्रां",
     "applicationProcedure": "अर्ज करण्याची प्रक्रिया",
     "departmentLabel": "अंमलबजावणी विभाग:",
-    "officialReference": "अधिकृत संदर्भ वेबसाइट"
+    "officialReference": "अधिकृत संदर्भ वेबसाइट",
+    "applicationPortalUnavailable": "अधिकृत अर्ज पोर्टल सध्या उपलब्ध ना",
+    "officialSchemeInfo": "अधिकृत येवजण म्हायती / अधिसूचना",
+    "officialSchemeInfoShort": "अधिकृत येवजण म्हायती"
   },
   "eligibility": {
     "title": "सरकारी योज़ना पात्रता तपासणी",

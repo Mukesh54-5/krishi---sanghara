@@ -310,7 +310,10 @@
     "requiredDocuments": "মথৌ তাবা দক্বুমেন্তশিং",
     "applicationProcedure": "এপ্লিকেসন তৌবগী থৌওং",
     "departmentLabel": "ইমপ্লিমেন্টিং দিপার্তমেন্ত:",
-    "officialReference": "অফিসিয়েল রেফারেন্স ওইবসাইত"
+    "officialReference": "অফিসিয়েল রেফারেন্স ওইবসাইত",
+    "applicationPortalUnavailable": "অফিসিয়েল এপ্লিকেসন পোর্তাল হৌজিক ফংদে",
+    "officialSchemeInfo": "অফিসিয়েল স্কিম ই-পাউ / নোটিফিকেসন",
+    "officialSchemeInfoShort": "অফিসিয়েল স্কিম ই-পাউ"
   },
   "eligibility": {
     "title": "সরকারগী স্কিমগী তৌবা ঙম্বগী চেক তৌবা",

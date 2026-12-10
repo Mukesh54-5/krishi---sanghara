@@ -32,6 +32,7 @@ export interface EligibilityRules {
   department?: string;
   status?: 'Active' | 'Discontinued' | 'Temporarily Closed' | string;
   referenceUrl?: string;
+  applicationPortalUnavailable?: boolean;
   notes: string[];
 }
 

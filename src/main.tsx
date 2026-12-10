@@ -4,10 +4,12 @@ import { initPortalI18n } from './translations/i18n';
 import './index.css';
 import App from './App.tsx';
 
-void initPortalI18n().finally(() => {
-  createRoot(document.getElementById('root')!).render(
-    <StrictMode>
-      <App />
-    </StrictMode>
-  );
-});
+void initPortalI18n()
+  .catch(() => {})
+  .finally(() => {
+    createRoot(document.getElementById('root')!).render(
+      <StrictMode>
+        <App />
+      </StrictMode>
+    );
+  });

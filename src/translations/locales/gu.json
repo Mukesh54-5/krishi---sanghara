@@ -310,7 +310,10 @@
     "requiredDocuments": "જરૂરી દસ્તાવેજો",
     "applicationProcedure": "અરજી કરવાની પ્રક્રિયા",
     "departmentLabel": "અમલીકરણ વિભાગ:",
-    "officialReference": "સત્તાવાર સંદર્ભ વેબસાઇટ"
+    "officialReference": "સત્તાવાર સંદર્ભ વેબસાઇટ",
+    "applicationPortalUnavailable": "સત્તાવાર અરજી પોર્ટલ હાલમાં ઉપલબ્ધ નથી",
+    "officialSchemeInfo": "સત્તાવાર યોજના માહિતી / જાહેરનામું",
+    "officialSchemeInfoShort": "સત્તાવાર યોજના માહિતી"
   },
   "eligibility": {
     "title": "સરકારી યોજના પાત્રતા તપાસનાર",

@@ -310,7 +310,10 @@
     "requiredDocuments": "ആവശ്യമായ രേഖകൾ",
     "applicationProcedure": "അപേക്ഷാ നടപടിക്രമം",
     "departmentLabel": "നടപ്പാക്കുന്ന വകുപ്പ്:",
-    "officialReference": "ഔദ്യോഗിക റഫറൻസ് വെബ്സൈറ്റ്"
+    "officialReference": "ഔദ്യോഗിക റഫറൻസ് വെബ്സൈറ്റ്",
+    "applicationPortalUnavailable": "ഔദ്യോഗിക അപേക്ഷാ പോർട്ടൽ നിലവിൽ ലഭ്യമല്ല",
+    "officialSchemeInfo": "ഔദ്യോഗിക പദ്ധതി വിവരം / വിജ്ഞാപനം",
+    "officialSchemeInfoShort": "ഔദ്യോഗിക പദ്ധതി വിവരം"
   },
   "eligibility": {
     "title": "സർക്കാർ പദ്ധതി യോഗ്യതാ പരിശോധന",

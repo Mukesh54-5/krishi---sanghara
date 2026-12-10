@@ -110,6 +110,7 @@ export const SchemeDetailPage: React.FC = () => {
   const department = scheme.eligibilityRules?.department || '';
   const status = scheme.eligibilityRules?.status || 'Active';
   const referenceUrl = scheme.eligibilityRules?.referenceUrl || '';
+  const isApplicationPortalUnavailable = Boolean(scheme.eligibilityRules?.applicationPortalUnavailable);
   const statusClass =
     status === 'Discontinued'
       ? 'text-red-700 bg-red-50 border-red-200'
@@ -186,6 +187,12 @@ export const SchemeDetailPage: React.FC = () => {
           {tr(scheme.overview)}
         </p>
 
+        {isApplicationPortalUnavailable && (
+          <div className="mt-4 px-3.5 py-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-sm font-medium">
+            {t('schemeDetail.applicationPortalUnavailable')}
+          </div>
+        )}
+
         <div id="official-portal" className="mt-6 flex flex-wrap gap-3 scroll-mt-20">
           <a
             href={scheme.officialUrl}
@@ -193,7 +200,11 @@ export const SchemeDetailPage: React.FC = () => {
             rel="noopener noreferrer"
             className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#F47721] hover:bg-[#d96312] text-white text-sm font-semibold rounded transition-colors"
           >
-            <span>{t('schemeDetail.visitOfficialPortal')}</span>
+            <span>
+              {isApplicationPortalUnavailable
+                ? t('schemeDetail.officialSchemeInfo')
+                : t('schemeDetail.visitOfficialPortal')}
+            </span>
             <ExternalLink className="w-4 h-4" aria-hidden="true" />
           </a>
 

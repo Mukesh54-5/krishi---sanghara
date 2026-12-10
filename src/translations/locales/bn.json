@@ -310,7 +310,10 @@
     "requiredDocuments": "প্রয়োজনীয় নথি",
     "applicationProcedure": "আবেদনের পদ্ধতি",
     "departmentLabel": "বাস্তবায়নকারী বিভাগ:",
-    "officialReference": "সরকারি রেফারেন্স ওয়েবসাইট"
+    "officialReference": "সরকারি রেফারেন্স ওয়েবসাইট",
+    "applicationPortalUnavailable": "সরকারি আবেদন পোর্টাল বর্তমানে উপলব্ধ নয়",
+    "officialSchemeInfo": "সরকারি প্রকল্পের তথ্য / বিজ্ঞপ্তি",
+    "officialSchemeInfoShort": "সরকারি প্রকল্পের তথ্য"
   },
   "eligibility": {
     "title": "সরকারি প্রকল্পের যোগ্যতা যাচাইকারী",
